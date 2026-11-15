@@ -186,8 +186,57 @@ test('regeneration keeps notes local until the Agent saves preferences and versi
     await expect.poll(async () => (await readShot()).images.length).toBe(beforeTrial.images.length + index + 1);
     expect((await read(destination.shot.id)).creations[0].prompt).toContain(direction);
   }
+  await page.reload();
+  const imageReceipts = agent.getByRole('region', { name: '指令结果' }).filter({ hasText: '已按要求提交图片候选' });
+  await expect(imageReceipts).toHaveCount(2);
+  for (const receipt of await imageReceipts.all()) {
+    await expect(receipt).not.toContainText(/任务\s+\d+|创作记录\s+[\da-f-]{36}/i);
+  }
   expect(await readShot()).toMatchObject({
     description: beforeTrial.description, selectedImageId: beforeTrial.selectedImageId,
   });
-  await writeFile(testInfo.outputPath('image-learning-evidence.json'), JSON.stringify({ sourceEvidence, ordinary, applied, final }, null, 2) + '\n');
+
+  await page.goto(first.url);
+  const input = agent.getByLabel('Agent 指令');
+  const mentions = agent.getByRole('listbox', { name: '引用素材' });
+  const included = agent.locator('[aria-label="待发送引用"]');
+  await input.fill('@沈');
+  await expect(mentions.getByRole('option', { name: '沈夜', exact: true })).toBeVisible();
+  await input.press('Enter');
+  await expect(included).toContainText('人物 · 沈夜');
+  const [character] = await (await page.request.get(`/api/projects/${first.project.id}/characters`)).json();
+  const characterPath = `/api/image-experience/targets/CHARACTER/${character.id}`;
+  const characterInstruction = '给它生成一版参考图，衣领用深蓝色';
+  await send(characterInstruction, '已按要求提交图片候选');
+  await expect.poll(async () => {
+    const latest = (await (await page.request.get(characterPath)).json()).creations[0];
+    return latest?.resultUrl ? latest.instruction : undefined;
+  }).toBe(characterInstruction);
+  await input.fill('@沈');
+  await expect(mentions.getByRole('option', { name: '沈夜', exact: true })).toBeVisible();
+  await input.press('Enter');
+  await input.fill('＠场景');
+  const scene = mentions.getByRole('group', { name: '场景' }).getByRole('option').first();
+  const sceneName = await scene.innerText();
+  await scene.click();
+  await expect(included).toContainText(`场景 · ${sceneName}`);
+  await included.getByRole('button', { name: `移除引用 ${sceneName}` }).click();
+  await expect(included).not.toContainText(`场景 · ${sceneName}`);
+  await input.fill('@人物柔光');
+  await expect(mentions.getByRole('option', { name: /人物柔光配方.*v2/ })).toBeVisible();
+  await input.press('Enter');
+  await expect(included).toContainText('创作配方 · 人物柔光配方');
+  await send('生成第1镜分镜图：lighting=清晨柔光', '已按要求提交图片候选');
+  await expect.poll(async () => {
+    const latest = (await read(first.shot.id)).creations[0];
+    return latest?.resultUrl ? latest.learning?.recipe?.version : undefined;
+  }).toBe(2);
+  const mentioned = (await read(first.shot.id)).creations[0];
+  expect(mentioned.learning.recipe).toMatchObject({ version: 2, parameters: { lighting: '清晨柔光' } });
+  await page.reload();
+  const savedReferences = agent.locator('[aria-label="已引用素材"]').filter({ hasText: '人物柔光配方' });
+  await expect(savedReferences).toContainText('人物 · 沈夜');
+  await expect(savedReferences).toContainText('创作配方 · 人物柔光配方 · v2');
+  await writeFile(testInfo.outputPath('image-learning-evidence.json'),
+    JSON.stringify({ sourceEvidence, ordinary, applied, final, mentioned }, null, 2) + '\n');
 });

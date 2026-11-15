@@ -227,6 +227,54 @@ class AgentContextIntegrationTest extends PostgresSupport {
         assertThat(result).contains("false","BUSINESS_404").doesNotContain("沈夜走进便利店");
     }
 
+    @Test void compactPersistsBelowTheTriggerAndTheNextRunUsesItWithoutLosingTheArchive() throws Exception {
+        String contextPath="/api/agent/conversations/"+conversation+"/context";
+        String scopePath=contextPath+"?episodeId="+episode;
+        assertThat(getJson(scopePath).path("budgetBytes").asInt()).isEqualTo(32768);
+        long receipts=db.fetchCount(db.selectFrom("agent_command_receipt"));
+        String first="旧设定"+"请保留雨夜开场。".repeat(38)+"关键决定：保留钟声。";
+        UUID firstRun=main(first);
+        String original=db.fetchOne("select messages from agent_run where id=?",firstRun).get(0,String.class);
+        int before=getJson(scopePath).path("usedBytes").asInt();
+        assertThat(before).isLessThan(32768);
+
+        UUID requestKey=UUID.randomUUID();
+        UUID compact=main("/compact",requestKey);
+        var view=runtime.view(alice.id(),compact);
+        assertThat(view.state()).isEqualTo("DONE");
+        assertThat(view.modelRounds()).isZero();
+        assertThat(view.toolCount()).isZero();
+        assertThat(view.context().summaryCalls()).isPositive();
+        assertThat(view.context().afterBytes()).isLessThan(view.context().beforeBytes());
+        assertThat(getJson(scopePath).path("usedBytes").asInt()).isLessThan(before);
+        assertThat(main("/compact",requestKey)).isEqualTo(compact);
+        assertThat(runtime.view(alice.id(),compact).context()).isEqualTo(view.context());
+        assertThat(runtime.view(alice.id(),main("/compact")).context().summaryCalls()).isZero();
+        assertThat(db.fetchCount(db.selectFrom("agent_command_receipt"))).isEqualTo(receipts);
+
+        UUID next=main("继续聊这一集");
+        var sent=json.readTree(db.fetchOne("select request from agent_model_call where run_id=? and round=1",next).get(0,String.class));
+        assertThat(sent.toString()).contains("context_summary","保留钟声","继续聊这一集").doesNotContain(first,"/compact");
+        var summary=json.readTree(sent.path("messages").get(1).path("content").asText());
+        assertThat(contexts.readHistory(alice.id(),next,summary.path("archive").path("through").asInt(),0,8192).text()).contains(first);
+        assertThat(db.fetchOne("select messages from agent_run where id=?",firstRun).get(0,String.class)).isEqualTo(original);
+        assertThat(getJson("/api/agent/conversations/"+conversation).path("messages").get(0).path("instruction").asText()).isEqualTo(first);
+        mvc.perform(get(scopePath).with(user(bob))).andExpect(status().isNotFound());
+        mvc.perform(get(contextPath+"?projectId="+project).with(user(alice))).andExpect(status().isNotFound());
+
+        String more="再补充一个设定："+"结尾让角色回到楼顶。".repeat(30)+"关键决定：用空镜收尾。";
+        main(more);
+        UUID second=main("／compact");
+        var merged=db.fetchOne("select summary from agent_context_summary where run_id=?",second).get(0,String.class);
+        assertThat(merged).contains("保留钟声","用空镜收尾");
+        var chunks=db.fetch("""
+            select c.request from agent_compaction_call c join agent_context_summary s on s.id=c.summary_id
+            where s.run_id=? order by c.part
+            """,second).getValues(0,String.class);
+        assertThat(chunks).isNotEmpty().allSatisfy(chunk -> assertThat(chunk).doesNotContain(first));
+        assertThat(chunks.getFirst()).contains(more);
+    }
+
     private UUID seed(int groups,int assistantBytes,int toolBytes) throws Exception {
         UUID id=main("把项目风格改为写实");
         var messages=(ArrayNode)json.readTree(db.fetchOne("select messages from agent_run where id=?",id).get(0,String.class));
@@ -246,7 +294,10 @@ class AgentContextIntegrationTest extends PostgresSupport {
         return id;
     }
     private UUID main(String instruction) throws Exception {
-        var result=mvc.perform(multipart("/api/agent/conversations/"+conversation+"/messages").param("requestKey",UUID.randomUUID().toString())
+        return main(instruction,UUID.randomUUID());
+    }
+    private UUID main(String instruction,UUID requestKey) throws Exception {
+        var result=mvc.perform(multipart("/api/agent/conversations/"+conversation+"/messages").param("requestKey",requestKey.toString())
             .param("projectId",Long.toString(project)).param("episodeId",Long.toString(episode)).param("instruction",instruction).with(user(alice)).with(csrf()))
             .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
         var messages=json.readTree(result).path("messages");return UUID.fromString(messages.get(messages.size()-1).path("execution").path("id").asText());

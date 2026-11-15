@@ -17,6 +17,7 @@ import com.vibestory.shot.ShotService;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import org.jooq.DSLContext;
@@ -39,6 +40,7 @@ public class CreativeWorkflows {
     public record CreativePlanPreview(UUID id, List<EpisodePreview> episodes, List<AssetDraft> characters, List<AssetDraft> scenes) {}
     record PlanDraft(List<EpisodeDraft> episodes, List<AssetDraft> characters, List<AssetDraft> scenes) {}
     public record CreativeStoryboard(UUID id, List<TextProvider.ShotDraft> shots) {}
+    record EpisodeContinuation(String episodeId, String title, CreativeTurn turn, String progress, boolean finished) {}
 
     private static final int EPISODE_LIMIT = 32_000;
     private final DSLContext db;
@@ -103,6 +105,17 @@ public class CreativeWorkflows {
         return new CreativeProject(source == null ? null : new CreativeSource(source.get("id", String.class), source.get("name", String.class),
                 source.get("characters", Integer.class), SourceKind.valueOf(source.get("kind", String.class)), source.get("idea_text", String.class)),
             plan == null ? null : turn(plan, Role.PLAN, current), preview);
+    }
+
+    @Transactional
+    public CreativeTurn startIdea(long user, long project, UUID key, String idea) {
+        lockProject(user, project);
+        var existing = latestSource(project);
+        boolean replay = existing != null && key.equals(existing.get("request_key", UUID.class));
+        if (!replay && (existing != null || db.fetchExists(db.selectOne().from("episode").where("project_id=?", project))))
+            throw ApiException.conflict("项目已有故事来源或分集，请先查看项目进度");
+        upload(user, project, key, "故事想法", idea.length() < 10 ? "短剧创作想法：" + idea : idea, SourceKind.IDEA);
+        return plan(user, project, key, "");
     }
 
     @Transactional
@@ -201,7 +214,54 @@ public class CreativeWorkflows {
     }
 
     @Transactional
+    CreativeTurn originalScript(long user, long project, long episode, UUID key, String instruction, String brief) {
+        var target = lockEpisode(user, episode, project);
+        UUID session = childSession(user, project, episode, Role.SCRIPT);
+        var previous = replay(session, key, instruction, null);
+        if (previous != null) {
+            if (!Boolean.TRUE.equals(previous.get("original_script")) || !brief.equals(previous.get("body")))
+                throw ApiException.conflict("同一请求标识不能用于不同创作设定");
+            return turn(previous, Role.SCRIPT, sameLong(previous, "story_revision", target, "story_revision"));
+        }
+        if (!target.get("story_content", String.class).isBlank())
+            throw ApiException.conflict("本集已有正文，可先整理成待审稿");
+        TextInput.validate(brief, 16_000, "创作设定");
+        var draft = enqueue(session, key, instruction, null, null, null, target.get("story_revision", Long.class), null, brief);
+        db.execute("update creative_turn set original_script=true where id=?", draft.get("id"));
+        return turn(draft, Role.SCRIPT, true);
+    }
+
+    @Transactional
+    void saveScriptDraft(long user, long project, long episode, UUID draftId, Long expectedRevision) {
+        var target = lockEpisode(user, episode, project);
+        var draft = requireTurn(project, episode, Role.SCRIPT, draftId);
+        requireResult(draft);
+        if (!sameLong(draft, "story_revision", target, "story_revision"))
+            throw ApiException.conflict("正文已变化，请先核对当前正文与剧本草案");
+        String script = decode(draft.get("result", String.class), ScriptDraft.class).script();
+        saveScriptText(user, episode, target, script, expectedRevision);
+    }
+
+    @Transactional
+    void saveReplyScript(long user, long project, long episode, String script, Long expectedRevision) {
+        saveScriptText(user, episode, lockEpisode(user, episode, project), script, expectedRevision);
+    }
+
+    private void saveScriptText(long user, long episode, Record target, String script, Long expectedRevision) {
+        validateScript(script);
+        if (script.equals(target.get("story_content", String.class))) return;
+        if (!target.get("story_content", String.class).isBlank() && expectedRevision == null)
+            throw ApiException.conflict("本集已有正文，请先读取正文版本，并确认要替换的内容");
+        episodes.story(user, episode, script, expectedRevision == null ? target.get("story_revision", Long.class) : expectedRevision);
+    }
+
+    @Transactional
     public CreativeTurn storyboard(long user, long episode, Long requestedProject, UUID key, UUID scriptId, String instruction) {
+        return storyboard(user, episode, requestedProject, key, scriptId, instruction, null);
+    }
+
+    @Transactional
+    CreativeTurn storyboard(long user, long episode, Long requestedProject, UUID key, UUID scriptId, String instruction, Integer shotCount) {
         var row = lockEpisode(user, episode, requestedProject);
         long project = row.get("project_id", Long.class);
         UUID session = childSession(user, project, episode, Role.STORYBOARD);
@@ -213,8 +273,72 @@ public class CreativeWorkflows {
         scriptId = script.get("id", UUID.class);
         var previous = latestReady(session);
         UUID previousId = previous != null && scriptId.equals(previous.get("script_id", UUID.class)) ? previous.get("id", UUID.class) : null;
-        return turn(enqueue(session, key, instruction, null, scriptId, previousId,
-            row.get("story_revision", Long.class), row.get("shot_revision", Long.class), null), Role.STORYBOARD, true);
+        var draft = enqueue(session, key, instruction, null, scriptId, previousId,
+            row.get("story_revision", Long.class), row.get("shot_revision", Long.class), null);
+        if (shotCount != null) db.execute("update creative_turn set requested_shot_count=? where id=?", shotCount, draft.get("id"));
+        return turn(draft, Role.STORYBOARD, true);
+    }
+
+    @Transactional
+    EpisodeContinuation continueEpisode(long user, long project, UUID run, Long currentEpisode, String title,
+                                        boolean planShots, int shotCount, String instruction) {
+        lockProject(user, project);
+        var parent = db.fetchOne("""
+            select continuation_episode_id from agent_run where id=? and user_id=? and project_id=? and role='MAIN'
+            """, run, user, project);
+        if (parent == null) throw ApiException.notFound();
+        Long episode = parent.get(0, Long.class);
+        if (episode == null) {
+            Record current = currentEpisode == null ? null : lockEpisode(user, currentEpisode, project);
+            if (current != null && (!current.get("story_content", String.class).isBlank()
+                    || current.get("breakdown_task_id") != null
+                    || db.fetchExists(db.selectOne().from("shot").where("episode_id=?", currentEpisode))))
+                throw ApiException.conflict("本集已有正文或镜头，请选择空白分集续写");
+            Integer currentIndex = current == null ? null : current.get("episode_index", Integer.class);
+            var source = db.fetchOne("""
+                select id,story_revision,story_content from episode where project_id=? and user_id=?
+                and (cast(? as integer) is null or episode_index < cast(? as integer))
+                order by episode_index desc limit 1
+                """, project, user, currentIndex, currentIndex);
+            if (source == null || source.get("story_content", String.class).strip().length() < 20)
+                throw ApiException.conflict("上一集需要有至少 20 字的正文，才能续写新一集");
+            var target = current == null ? episodes.create(user, project, title.isBlank() ? null : title) : episodes.get(user, currentEpisode);
+            episode = Long.parseLong(target.id());
+            db.execute("update agent_run set continuation_episode_id=? where id=?", episode, run);
+            var session = childSession(user, project, episode, Role.SCRIPT);
+            String body = source.get("story_content", String.class);
+            int size = body.codePointCount(0, body.length());
+            String ending = body.substring(body.offsetByCodePoints(0, Math.max(0, size - EPISODE_LIMIT)));
+            var draft = enqueue(session, run, instruction, null, null, null, target.storyRevision(), null, ending);
+            db.execute("""
+                update creative_turn set continuation_source_episode_id=?, continuation_source_revision=?, requested_shot_count=?
+                where id=?
+                """, source.get("id"), source.get("story_revision"), shotCount == 0 ? null : shotCount, draft.get("id"));
+            return new EpisodeContinuation(target.id(), target.title(), turn(draft, Role.SCRIPT, true), "正在续写剧本", false);
+        }
+
+        var target = lockEpisode(user, episode, project);
+        String episodeId = Long.toString(episode);
+        String episodeTitle = target.get("title", String.class);
+        var script = replay(sessionId(project, episode, Role.SCRIPT), run, instruction, null);
+        if (script == null) throw ApiException.conflict("续写任务已移除，请检查分集");
+        if (state(script) == CreativeState.QUEUED || state(script) == CreativeState.RUNNING)
+            return new EpisodeContinuation(episodeId, episodeTitle, turn(script, Role.SCRIPT, true), "正在续写剧本", false);
+        if (state(script) != CreativeState.READY)
+            throw ApiException.conflict("剧本未完成：" + script.get("error", String.class));
+        if (!planShots) return new EpisodeContinuation(episodeId, episodeTitle, turn(script, Role.SCRIPT,
+            sameLong(script, "story_revision", target, "story_revision")), "已保存续写正文", true);
+
+        UUID scriptId = script.get("id", UUID.class);
+        var board = storyboard(user, episode, project, run, scriptId, instruction, script.get("requested_shot_count", Integer.class));
+        if (board.state() == CreativeState.QUEUED || board.state() == CreativeState.RUNNING) {
+            return new EpisodeContinuation(episodeId, episodeTitle, board, "剧本已保存，正在规划分镜", false);
+        }
+        if (board.state() == CreativeState.FAILED || board.state() == CreativeState.UNKNOWN)
+            throw ApiException.conflict("分镜未完成：" + board.error());
+        var applied = applyStoryboard(user, episode, project, board.id());
+        return new EpisodeContinuation(episodeId, episodeTitle, applied, "已续写剧本并生成 " + applied.appliedIds().size() + " 个分镜",
+            true);
     }
 
     @Transactional(readOnly = true)
@@ -256,6 +380,14 @@ public class CreativeWorkflows {
     // Only the child tool set calls these methods. Identity comes from the run, never model arguments.
     Object childInput(long user, UUID id) {
         var turn = childTurn(user, id);
+        if (Boolean.TRUE.equals(turn.get("original_script"))) return Map.of("brief", turn.get("body", String.class),
+            "episodeNumber", episodeRow(user, turn.get("episode_id", Long.class), turn.get("project_id", Long.class))
+                .get("episode_index", Integer.class));
+        if (turn.get("continuation_source_episode_id") != null) return Map.of(
+            "previousEpisode", turn.get("body", String.class),
+            "previousEpisodeId", turn.get("continuation_source_episode_id", Long.class),
+            "previousStoryRevision", turn.get("continuation_source_revision", Long.class),
+            "episodeNumber", db.fetchOne("select episode_index from episode where id=?", turn.get("episode_id")).get(0, Integer.class));
         if (turn.get("body") != null) return java.util.Map.of("source", turn.get("body", String.class),
             "storyRevision", turn.get("story_revision", Long.class));
         var script = db.fetchOne("select result from creative_turn where id=? and state='READY'", turn.get("script_id"));
@@ -263,6 +395,7 @@ public class CreativeWorkflows {
         long project = turn.get("project_id", Long.class);
         return java.util.Map.of("script", decode(script.get(0, String.class), ScriptDraft.class).script(),
             "scriptId", turn.get("script_id", UUID.class), "episodeId", turn.get("episode_id", Long.class),
+            "requestedShotCount", Objects.requireNonNullElse(turn.get("requested_shot_count", Integer.class), 0),
             "characters", db.fetch("select name from character_asset where project_id=? order by id limit 30", project).getValues("name", String.class),
             "scenes", db.fetch("select name from scene_asset where project_id=? order by id limit 30", project).getValues("name", String.class));
     }
@@ -278,17 +411,20 @@ public class CreativeWorkflows {
         var turn = childTurn(user, id);
         Object result;
         String summary;
+        Long storyRevision = turn.get("story_revision", Long.class);
         Role role = Role.valueOf(turn.get("role", String.class));
         if (role == Role.SCRIPT) {
             if (!draft.path("script").isTextual() || !draft.path("summary").isTextual())
                 throw ApiException.badRequest("script 和 summary 必须是字符串");
             var script = strictDraft(draft, ScriptDraft.class);
-            TextInput.validate(script.script(), 128_000, "脚本");
+            validateScript(script.script());
             TextInput.validate(script.summary(), 800, "脚本摘要");
-            if (script.script().strip().length() < 20 || script.script().length() > 32_000)
-                throw ApiException.badRequest("script 须为 20 至 32000 字符，请修改后再次提交");
             result = script;
             summary = CreativeSkill.clip(script.summary(), 150);
+            if (turn.get("continuation_source_episode_id") != null || Boolean.TRUE.equals(turn.get("original_script"))) {
+                var savedEpisode = episodes.story(user, turn.get("episode_id", Long.class), script.script(), storyRevision);
+                storyRevision = savedEpisode.storyRevision();
+            }
         } else {
             if (!draft.isObject() || draft.size() != 1 || !draft.path("shots").isArray())
                 throw ApiException.badRequest("draft 只包含 shots 镜头数组");
@@ -303,16 +439,25 @@ public class CreativeWorkflows {
             }
             var board = java.util.Arrays.asList(strictDraft(draft.path("shots"), TextProvider.ShotDraft[].class));
             new com.vibestory.provider.ShotDraftValidation().validate(board);
+            Integer requestedCount = turn.get("requested_shot_count", Integer.class);
+            if (requestedCount != null && board.size() != requestedCount)
+                throw ApiException.badRequest("本轮需要 " + requestedCount + " 个分镜，请调整数量后再提交");
             result = board.stream().map(TextProvider.ShotDraft::withDefaultDuration).toList();
             summary = "分镜草案包含 " + board.size() + " 镜，待审阅应用";
         }
-        // Draft creation preserves the frozen input; applying it still checks the current revisions.
+        // A continuation saves the episode story and advances its draft revision in the same tool transaction.
         var saved = db.fetchOne("""
-            update creative_turn set result=?::jsonb,summary=?,state='READY',lease_id=null,lease_until=null
+            update creative_turn set result=?::jsonb,summary=?,story_revision=?,state='READY',lease_id=null,lease_until=null
             where id=? and state='RUNNING' and lease_id=? and lease_until >= clock_timestamp() returning *
-            """, encode(result), summary, id, lease);
+            """, encode(result), summary, storyRevision, id, lease);
         if (saved == null) throw ApiException.conflict("子任务执行租约已变化");
         return turn(saved, role, true);
+    }
+
+    private void validateScript(String script) {
+        TextInput.validate(script, 128_000, "脚本");
+        if (script.strip().length() < 20 || script.length() > EPISODE_LIMIT)
+            throw ApiException.badRequest("剧本须为 20 至 32000 字符");
     }
 
     private Record childTurn(long user, UUID id) {

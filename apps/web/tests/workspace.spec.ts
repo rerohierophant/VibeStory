@@ -32,6 +32,34 @@ async function openBlankEpisode(page: Page) {
   await page.goto(`${projectPath}/episodes/${id}/story`);
 }
 
+test('Agent continues a project from its overview and opens five saved shots after reload', async ({ page }) => {
+  await login(page);
+  const csrf = await (await page.request.get('/api/auth/csrf')).json();
+  const headers = { [csrf.headerName]: csrf.token };
+  const project = await page.request.post('/api/projects', { headers, data: { name: '续集验收', visualType: 'realistic' } });
+  expect(project.status()).toBe(201);
+  const projectId = (await project.json()).id;
+  const first = await page.request.post(`/api/projects/${projectId}/episodes`, { headers, data: { title: '守塔人最后一夜' } });
+  expect(first.status()).toBe(201);
+  const episodeId = (await first.json()).id;
+  const story = '旧灯塔退役的最后一晚，穿黄雨衣的女孩朝海面闪了两下红灯，远处的船回了一个白色的光点。';
+  expect((await page.request.put(`/api/episodes/${episodeId}/story`, { headers, data: { story } })).ok()).toBe(true);
+
+  await page.goto(`/projects/${projectId}`);
+  const panel = page.getByRole('complementary', { name: 'Agent 对话' });
+  await panel.getByLabel('Agent 指令').fill('能帮我新建一集吗，剧情你自己扩展一下，新的这集大概5个分镜就行');
+  await panel.getByRole('button', { name: '发送', exact: true }).click();
+  const reply = panel.getByRole('status');
+  await expect(reply.filter({ hasText: /正在续写剧本|正在规划分镜|已续写剧本并生成 5 个分镜/ })).toBeVisible();
+  await page.reload();
+  await expect(reply.filter({ hasText: /已续写剧本并生成 5 个分镜/ })).toBeVisible();
+  await panel.getByRole('button', { name: '查看分镜', exact: true }).click();
+  await expect(page).toHaveURL(/\/episodes\/\d+\/storyboard$/);
+  await expect(page.locator('tbody tr')).toHaveCount(5);
+  await page.getByRole('link', { name: '故事', exact: true }).click();
+  await expect(page.getByLabel('剧本正文')).toHaveValue(/白色的光点[\s\S]*次日清晨/);
+});
+
 test('browser workflow persists projects, edits, asset uploads, images and video with fixed first-frame source', async ({ page }, testInfo) => {
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
   await login(page);
@@ -345,6 +373,21 @@ test('Agent previews and saves the third shot through the Mock workbench', async
   expect(episode.status()).toBe(201);
   const episodeId = (await episode.json()).id;
   const path = `/api/episodes/${episodeId}`;
+  const panel = page.getByRole('complementary', { name: 'Agent 对话' });
+  const field = panel.getByLabel('Agent 指令');
+  const menu = panel.getByRole('listbox', { name: '快捷操作' });
+  await page.goto('/');
+  await page.getByRole('button', { name: '打开 Agent 对话' }).click();
+  await field.fill('/');
+  await expect(menu.getByRole('option', { name: /打开《Agent 改镜验收》第 1 集/ })).toBeVisible();
+  await expect(menu).not.toContainText('《雨夜》');
+  await expect(menu).not.toContainText('第 3 镜');
+  await menu.getByRole('option', { name: /打开《Agent 改镜验收》第 1 集/ }).click();
+  await expect(page).toHaveURL(`/projects/${projectId}/episodes/${episodeId}/story`);
+  await expect(panel.getByRole('heading', { name: '第 1 集 · 主会话' })).toBeVisible();
+  await field.fill('/');
+  await expect(panel.getByText('当前没有可用的快捷操作')).toBeVisible();
+  await expect(menu.getByRole('option')).toHaveCount(0);
   const originalDialogue = '我们得马上离开这里。再晚一点就来不及了。';
   expect((await page.request.put(`${path}/story`, { headers, data: {
     story: `沈夜走进雨夜街道。\n便利店的门打开。\n沈夜说：「${originalDialogue}」`,
@@ -359,10 +402,7 @@ test('Agent previews and saves the third shot through the Mock workbench', async
   expect(before.dialogue).toBe(originalDialogue);
 
   await page.goto(`/projects/${projectId}/episodes/${episodeId}/storyboard`);
-  const panel = page.getByRole('complementary', { name: 'Agent 对话' });
   const proposal = panel.getByRole('region', { name: '改镜提案' }).last();
-  const field = panel.getByLabel('Agent 指令');
-  const menu = panel.getByRole('listbox', { name: '技能示例' });
   const send = panel.getByRole('button', { name: '发送', exact: true });
   const preview = async (instruction: string) => {
     await field.fill(instruction);
@@ -370,7 +410,8 @@ test('Agent previews and saves the third shot through the Mock workbench', async
   };
   await expect(menu).toHaveCount(0);
   await field.press('/');
-  await expect(menu.getByRole('group')).toHaveCount(6);
+  await expect(menu.getByRole('group', { name: '镜头编辑与确认' })).toBeVisible();
+  await expect(menu.getByRole('option', { name: /生成视频|确认第|拆成镜头|第 4 镜|\/compact/ })).toHaveCount(0);
   await expect(send).toBeDisabled();
   await field.press('Escape');
   await expect(menu).toHaveCount(0);
@@ -584,9 +625,16 @@ test('Agent starts blank chats, restores history and keeps uploaded images priva
   await send.click();
   const partial = panel.getByTestId('agent-streaming-reply');
   await expect(partial).toBeVisible();
+  const progress = panel.getByRole('region', { name: '创作执行记录' });
+  await expect(progress.getByText(/读取项目进度 · 完成/)).toBeVisible();
   await expect(partial).not.toHaveText('暂时无法识别这条指令，可以输入 / 查看可用操作。');
   const { events } = await readAgentReply(await streamed);
   expect(events[0].type).toBe('start');
+  const firstText = events.findIndex(event => event.type === 'delta');
+  expect(events.slice(1, firstText)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: 'progress', activeTool: 'get_status' }),
+    expect.objectContaining({ type: 'progress', execution: expect.objectContaining({ toolCount: 3 }) }),
+  ]));
   expect(events.filter(event => event.type === 'delta').length).toBeGreaterThan(1);
   await expect(panel.getByText(/暂时无法识别这条指令/)).toBeVisible();
   await expect(panel).not.toContainText('技能列表');

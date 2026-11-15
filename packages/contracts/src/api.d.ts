@@ -84,6 +84,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agent/conversations/{id}/context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["context_1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agent/conversations/{id}/messages": {
         parameters: {
             query?: never;
@@ -1493,9 +1509,11 @@ export interface components {
             /** Format: uuid */
             projectPlanId?: string;
             proposal?: components["schemas"]["Proposal"];
+            replyText?: string;
             /** @enum {string} */
             skill?: "WORKSPACE" | "STORY" | "SHOT" | "ASSET" | "GENERATE" | "PROGRESS";
             taskId?: string;
+            videoPreview?: boolean;
         };
         AssetCard: {
             description?: string;
@@ -1555,6 +1573,7 @@ export interface components {
             instruction?: string;
             /** Format: int64 */
             projectId?: number;
+            referenceKeys?: string[];
             /** Format: uuid */
             requestKey: string;
         };
@@ -1569,6 +1588,7 @@ export interface components {
             projectId?: string;
             /** @enum {string} */
             proposalState?: "PENDING" | "APPLIED" | "DISCARDED";
+            references?: components["schemas"]["Reference"][];
             result?: components["schemas"]["AgentResult"];
             suggestedInstruction?: string;
             workflow?: components["schemas"]["Workflow"];
@@ -1586,6 +1606,13 @@ export interface components {
             prunedResults?: number;
             /** Format: int32 */
             summaryCalls?: number;
+        };
+        ContextUsage: {
+            /** Format: int32 */
+            budgetBytes?: number;
+            compactionEnabled?: boolean;
+            /** Format: int32 */
+            usedBytes?: number;
         };
         Conversation: {
             /** Format: uuid */
@@ -2102,7 +2129,20 @@ export interface components {
             version?: number;
             versionId?: string;
         };
+        Reference: {
+            description?: string;
+            id?: string;
+            /** @enum {string} */
+            kind?: "CHARACTER" | "SCENE" | "RECIPE";
+            name?: string;
+            /** @enum {string} */
+            targetType?: "SHOT" | "CHARACTER" | "SCENE";
+            /** Format: int32 */
+            version?: number;
+        };
         ReplyEvent: {
+            activeTool?: string;
+            execution?: components["schemas"]["Execution"];
             /** Format: uuid */
             executionId?: string;
             /** Format: int32 */
@@ -2517,6 +2557,31 @@ export interface operations {
                 };
                 content: {
                     "*/*": components["schemas"]["Transcript"];
+                };
+            };
+        };
+    };
+    context_1: {
+        parameters: {
+            query?: {
+                projectId?: number;
+                episodeId?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ContextUsage"];
                 };
             };
         };

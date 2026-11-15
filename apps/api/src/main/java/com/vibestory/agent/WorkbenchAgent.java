@@ -30,10 +30,24 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class WorkbenchAgent {
     public record AgentResult(Skill skill, String message, List<String> details, String projectId, String episodeId,
-                              String taskId, String batchId, ShotEditProposals.Proposal proposal, UUID projectPlanId) {
+                              String taskId, String batchId, ShotEditProposals.Proposal proposal, UUID projectPlanId,
+                              String replyText, Boolean videoPreview) {
+        AgentResult(Skill skill, String message, List<String> details, String projectId, String episodeId,
+                    String taskId, String batchId, ShotEditProposals.Proposal proposal, UUID projectPlanId) {
+            this(skill, message, details, projectId, episodeId, taskId, batchId, proposal, projectPlanId, null, null);
+        }
         AgentResult(Skill skill, String message, List<String> details, String projectId, String episodeId,
                     String taskId, String batchId, ShotEditProposals.Proposal proposal) {
             this(skill, message, details, projectId, episodeId, taskId, batchId, proposal, null);
+        }
+        AgentResult withReplyText(String text) {
+            return new AgentResult(skill, message, details, projectId, episodeId, taskId, batchId, proposal, projectPlanId, text, videoPreview);
+        }
+        AgentResult withVideoPreview(String project, String episode) {
+            return new AgentResult(skill, message, details, project, episode, taskId, batchId, proposal, projectPlanId, replyText, true);
+        }
+        static AgentResult projectPlan(long project, UUID plan, String message) {
+            return new AgentResult(Skill.STORY, message, List.of(), Long.toString(project), null, null, null, null, plan);
         }
         static AgentResult note(Skill skill, String message, List<String> details) {
             return new AgentResult(skill, message, details, null, null, null, null, null);
@@ -144,7 +158,8 @@ public class WorkbenchAgent {
         String nonce = input.requestKey().toString();
         Skill skill = command.action().skill();
         return switch (command.action()) {
-            case START_SHORT_DRAMA -> startShortDrama(user, input.requestKey(), command.text(1), instruction);
+            case START_SHORT_DRAMA -> startShortDrama(user, project, input.requestKey(), command.text(1), instruction);
+            case START_PROJECT_IDEA -> startProjectIdea(user, required(project, "请先打开项目"), input.requestKey(), command.text(1));
             case OPEN_EPISODE -> openEpisode(user, command);
             case NEW_EPISODE -> {
                 long id = required(project, "请先打开项目");
@@ -166,10 +181,17 @@ public class WorkbenchAgent {
                 episodes.story(user, id, command.text(1));
                 yield AgentResult.note(skill, "已保存本集正文", List.of());
             }
-            case PLAN_PROJECT -> creativeReceipt(skill, "已登记项目分集规划",
-                creative.plan(user, required(project, "请先打开项目"), input.requestKey(), notes(command.text(1))));
-            case ACCEPT_EPISODE_PLAN -> creativeReceipt(skill, "已确认并创建分集",
-                creative.acceptPlan(user, required(project, "请先打开项目"), java.util.UUID.fromString(command.text(1))));
+            case PLAN_PROJECT -> {
+                long id = required(project, "请先打开项目");
+                var plan = creative.plan(user, id, input.requestKey(), notes(command.text(1)));
+                yield AgentResult.projectPlan(id, plan.id(), "已登记项目分集规划");
+            }
+            case REVIEW_EPISODE_PLAN -> reviewProjectPlan(user, required(project, "请先打开项目"));
+            case ACCEPT_EPISODE_PLAN -> {
+                long id = required(project, "请先打开项目");
+                yield command.text(1) == null ? reviewProjectPlan(user, id, "请先审阅并确认当前分集草案")
+                    : acceptProjectPlan(user, id, UUID.fromString(command.text(1)));
+            }
             case PREPARE_SCRIPT -> creativeReceipt(skill, "已派发剧本子 Agent",
                 creative.script(user, required(episode, "请先打开一集"), project, input.requestKey(), notes(command.text(1))));
             case PLAN_STORYBOARD -> creativeReceipt(skill, "已派发分镜子 Agent",
@@ -197,6 +219,7 @@ public class WorkbenchAgent {
             case MISSING_IMAGES -> missingImages(user, required(episode, "请先打开一集"), nonce, command.text(1) != null);
             case MISSING_VIDEOS -> missingVideos(user, required(episode, "请先打开一集"), nonce);
             case GENERATE_SHOT -> generateShot(user, shot(user, episode, command.number(1)), command.text(2));
+            case PREVIEW_VIDEOS -> previewVideos(user, project, episode);
             case SELECT_FRAME -> selectFrame(user, shot(user, episode, command.number(1)), command);
             case PROBLEMS -> problems(user, required(episode, "请先打开一集"));
             case VIDEO_SOURCE -> source(shot(user, episode, command.number(1)));
@@ -233,14 +256,46 @@ public class WorkbenchAgent {
 
     private static String notes(String value) { return value == null ? "" : value.strip(); }
 
-    private AgentResult startShortDrama(long user, UUID key, String theme, String instruction) {
+    private AgentResult startShortDrama(long user, Long currentProject, UUID key, String theme, String instruction) {
+        if (currentProject != null) return startProjectIdea(user, currentProject, key, instruction);
         var project = projects.create(user, theme.strip(), "realistic", null);
         long id = Long.parseLong(project.id());
-        String idea = instruction.length() >= 10 ? instruction : "创作短剧的想法：" + instruction;
-        creative.upload(user, id, key, "故事想法", idea, CreativeWorkflows.SourceKind.IDEA);
-        var plan = creative.plan(user, id, key, "");
-        return new AgentResult(Skill.STORY, "已创建《" + project.name() + "》并保存故事想法。", List.of(),
-            project.id(), null, null, null, null, plan.id());
+        var plan = creative.startIdea(user, id, key, instruction);
+        return AgentResult.projectPlan(id, plan.id(), "已创建《" + project.name() + "》并保存故事想法。");
+    }
+
+    AgentResult startProjectIdea(long user, long project, UUID key, String idea) {
+        var plan = creative.startIdea(user, project, key, idea.strip());
+        return AgentResult.projectPlan(project, plan.id(), "已将故事想法保存到当前项目，并开始规划分集。");
+    }
+
+    private AgentResult reviewProjectPlan(long user, long project) {
+        return reviewProjectPlan(user, project, "当前分集草案");
+    }
+
+    private AgentResult reviewProjectPlan(long user, long project, String message) {
+        var plan = creative.project(user, project).plan();
+        if (plan == null || !plan.current())
+            return AgentResult.note(Skill.STORY, "当前项目暂无分集草案。可以告诉我故事想法，或说「规划项目分集」。", List.of());
+        return AgentResult.projectPlan(project, plan.id(), message);
+    }
+
+    private AgentResult acceptProjectPlan(long user, long project, UUID plan) {
+        var accepted = creative.acceptPlan(user, project, plan);
+        if (accepted.appliedIds().size() != 1)
+            return AgentResult.projectPlan(project, plan, "已确认并创建分集");
+        return AgentResult.destination(Long.toString(project), accepted.appliedIds().getFirst(), "已确认并创建分集");
+    }
+
+    private AgentResult previewVideos(long user, Long project, Long episode) {
+        if (episode == null && project != null) {
+            var choices = episodes.list(user, project);
+            if (choices.size() == 1) episode = Long.parseLong(choices.getFirst().id());
+        }
+        var plan = workflow.plan(user, required(episode, "请先打开要预览的分集"));
+        int ready = plan.storyboard().shots() - plan.video().missing();
+        String message = ready == 0 ? "本集暂无已生成的视频，可在视频页查看进度。" : "本集已有 " + ready + " 个镜头的视频。";
+        return AgentResult.note(Skill.PROGRESS, message, List.of()).withVideoPreview(plan.projectId(), plan.episodeId());
     }
 
     private AgentResult creativeReceipt(Skill skill, String message, CreativeWorkflows.CreativeTurn turn) {
@@ -261,17 +316,19 @@ public class WorkbenchAgent {
             .map(member -> "第 " + member.seq() + " 镜 · " + member.reason()).forEach(details::add);
         var counts = batch.progress();
         String message = "出图批次已登记，新增 " + counts.accepted() + "、复用 " + counts.reused() + "、阻塞 " + counts.blocked();
-        return new AgentResult(Skill.GENERATE, message, details, null, null, null, batch.id(), null);
+        var plan = workflow.plan(user, episode);
+        return new AgentResult(Skill.GENERATE, message, details, plan.projectId(), plan.episodeId(), null, batch.id(), null);
     }
 
     private AgentResult missingVideos(long user, long episode, String nonce) {
         var submitted = workflow.generateMissingVideos(user, episode, nonce);
+        var plan = workflow.plan(user, episode);
         if (submitted.isEmpty()) return AgentResult.note(Skill.GENERATE, "本集暂无可提交的缺视频镜头",
-            List.of(workflow.plan(user, episode).next().message()));
+            List.of(plan.next().message())).withVideoPreview(plan.projectId(), plan.episodeId());
         var details = submitted.stream().map(batch -> "批次 " + batch.id() + " · 新增 " + batch.progress().accepted()
             + "、复用 " + batch.progress().reused() + "、阻塞 " + batch.progress().blocked()).toList();
         return new AgentResult(Skill.GENERATE, "已登记 " + submitted.size() + " 个视频批次", details,
-            null, null, null, submitted.getFirst().id(), null);
+            null, null, null, submitted.getFirst().id(), null).withVideoPreview(plan.projectId(), plan.episodeId());
     }
 
     private AgentResult generateShot(long user, ShotService.View shot, String media) {
@@ -281,7 +338,8 @@ public class WorkbenchAgent {
             throw ApiException.conflict("该镜头的" + media + "结果未知，请先处理原任务");
         var submission = workflow.generateShot(user, id,
             video ? GenerationBatch.Type.VIDEO : GenerationBatch.Type.IMAGE, null, true);
-        return AgentResult.task(Skill.GENERATE, "第 " + shot.seq() + " 镜的" + media + "任务已提交", submission);
+        var result = AgentResult.task(Skill.GENERATE, "第 " + shot.seq() + " 镜的" + media + "任务已提交", submission);
+        return video ? result.withVideoPreview(shot.projectId(), shot.episodeId()) : result;
     }
 
     private AgentResult selectFrame(long user, ShotService.View shot, Command command) {

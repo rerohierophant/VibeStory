@@ -38,6 +38,34 @@ test('a short drama request starts planning from the Agent and links to the fini
   expect(await (await page.request.get(`/api/projects/${projectId}/episodes`)).json()).toEqual([]);
 });
 
+test('the sidebar starts an existing empty project and confirms the reviewed draft in place', async ({ page }) => {
+  await page.goto('/login');
+  await page.getByLabel('邮箱', { exact: true }).fill(process.env.WEB_TEST_EMAIL!);
+  await page.getByLabel('密码', { exact: true }).fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole('button', { name: '进入工作台' }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await page.getByRole('button', { name: '新建项目', exact: true }).first().click();
+  await page.getByPlaceholder('例如：长夜将明').fill('侧栏分集确认');
+  await page.getByRole('button', { name: '创建项目', exact: true }).click();
+  await expect(page).toHaveURL(/\/projects\/\d+$/);
+  const projectPath = new URL(page.url()).pathname;
+  const panel = page.getByRole('complementary', { name: 'Agent 对话' });
+  const card = panel.getByRole('region', { name: '短剧创作进度' });
+  await panel.getByLabel('Agent 指令').fill('故事想法：一名值夜的修表师在钟表店发现一只来自明天的怀表。');
+  await panel.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(card.getByText('分集草案已就绪，待审阅。', { exact: true })).toBeVisible();
+  await page.reload();
+  await card.getByText('审阅分集草案', { exact: true }).click();
+  await card.getByText('审阅本集剧本', { exact: true }).click();
+  await expect(card.locator('details[open] > p').filter({ hasText: '来自明天的怀表' })).toBeVisible();
+  expect(await (await page.request.get(`/api${projectPath}/episodes`)).json()).toEqual([]);
+  await card.getByRole('button', { name: '确认分集与素材' }).click();
+  await expect(card.getByText('分集草案已确认。', { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(projectPath);
+  await card.getByRole('button', { name: '打开分集', exact: true }).click();
+  await expect(page.getByLabel('剧本正文')).toHaveValue(/来自明天的怀表/);
+});
+
 test('import long manuscript and hand off between persistent creative agents and media tools', async ({ page, context, baseURL }, testInfo) => {
   await context.route('**/*', route => route.request().url().startsWith(baseURL + '/') ? route.continue() : route.abort());
   await page.goto('/login');
@@ -130,9 +158,13 @@ test('import long manuscript and hand off between persistent creative agents and
   await expect.poll(async () => (await (await page.request.get(`/api/tasks/${image.taskId}`)).json()).ready).toBe(true);
   await send('确认第 1 镜');
   const video = await send('给第 1 镜生成视频');
+  await expect(agent.getByRole('button', { name: '打开视频预览', exact: true })).toBeVisible();
   await expect.poll(async () => (await (await page.request.get(`/api/tasks/${video.taskId}`)).json()).ready).toBe(true);
   const shots = await (await page.request.get(`/api/episodes/${episodeId}/shots`)).json();
   expect(shots[0].video.basedOn).toBe(shots[0].selectedImageId);
+  await agent.getByRole('button', { name: '打开视频预览', exact: true }).click();
+  await expect(page).toHaveURL(`/projects/${projectId}/episodes/${episodeId}/video`);
+  await expect(page.getByLabel('镜头视频')).toBeVisible();
 
   const episodeSource = (await (await page.request.get(`/api/episodes/${episodeId}`)).json()).story;
   await writeFile(testInfo.outputPath('token-fixture.json'), JSON.stringify({

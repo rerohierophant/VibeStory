@@ -221,10 +221,7 @@ public class ImageExperience {
     }
 
     public ImageProvider.RecipeUse useRecipe(long user, TargetType type, UUID versionId, Map<String, String> parameters) {
-        if (versionId == null) {
-            if (!parameters.isEmpty()) throw ApiException.badRequest("填写参数前请选择配方版本");
-            return null;
-        }
+        if (versionId == null) return null;
         var row = db.fetchOne("""
             select v.*,r.name,r.target_type from image_recipe_version v join image_recipe r on r.id=v.recipe_id
             where v.id=? and v.user_id=? and r.user_id=? and r.target_type=?

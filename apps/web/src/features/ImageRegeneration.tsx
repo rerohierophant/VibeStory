@@ -108,7 +108,7 @@ export function ImageRegenerationForm({ targetType, targetId, disabled, onClose,
         return;
       }
       const payload = { targetType, targetId, sourceTaskId: original?.taskId ?? null, instruction: note,
-        recipeVersionId: version?.id ?? null, parameters };
+        recipeVersionId: version?.id ?? null, parameters: version ? parameters : {} };
       const input = JSON.stringify(payload);
       if (request.current?.input !== input || request.current.reference !== reference) {
         request.current = { input, reference, key: crypto.randomUUID() };

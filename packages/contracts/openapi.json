@@ -82,6 +82,9 @@
           "proposal": {
             "$ref": "#/components/schemas/Proposal"
           },
+          "replyText": {
+            "type": "string"
+          },
           "skill": {
             "enum": [
               "WORKSPACE",
@@ -95,6 +98,9 @@
           },
           "taskId": {
             "type": "string"
+          },
+          "videoPreview": {
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -271,6 +277,16 @@
             "format": "int64",
             "type": "integer"
           },
+          "referenceKeys": {
+            "items": {
+              "maxLength": 48,
+              "minLength": 0,
+              "type": "string"
+            },
+            "maxItems": 6,
+            "minItems": 0,
+            "type": "array"
+          },
           "requestKey": {
             "format": "uuid",
             "type": "string"
@@ -318,6 +334,12 @@
             ],
             "type": "string"
           },
+          "references": {
+            "items": {
+              "$ref": "#/components/schemas/Reference"
+            },
+            "type": "array"
+          },
           "result": {
             "$ref": "#/components/schemas/AgentResult"
           },
@@ -353,6 +375,22 @@
             "type": "integer"
           },
           "summaryCalls": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ContextUsage": {
+        "properties": {
+          "budgetBytes": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "compactionEnabled": {
+            "type": "boolean"
+          },
+          "usedBytes": {
             "format": "int32",
             "type": "integer"
           }
@@ -1817,8 +1855,48 @@
         },
         "type": "object"
       },
+      "Reference": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "CHARACTER",
+              "SCENE",
+              "RECIPE"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "targetType": {
+            "enum": [
+              "SHOT",
+              "CHARACTER",
+              "SCENE"
+            ],
+            "type": "string"
+          },
+          "version": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "ReplyEvent": {
         "properties": {
+          "activeTool": {
+            "type": "string"
+          },
+          "execution": {
+            "$ref": "#/components/schemas/Execution"
+          },
           "executionId": {
             "format": "uuid",
             "type": "string"
@@ -2896,6 +2974,62 @@
               "*/*": {
                 "schema": {
                   "$ref": "#/components/schemas/Transcript"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "tags": [
+          "agent-conversation-controller"
+        ]
+      }
+    },
+    "/api/agent/conversations/{id}/context": {
+      "get": {
+        "operationId": "context_1",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "projectId",
+            "required": false,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "episodeId",
+            "required": false,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContextUsage"
                 }
               }
             },

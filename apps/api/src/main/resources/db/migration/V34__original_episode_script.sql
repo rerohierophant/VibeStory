@@ -1,0 +1,1 @@
+ALTER TABLE creative_turn ADD COLUMN original_script BOOLEAN NOT NULL DEFAULT FALSE;

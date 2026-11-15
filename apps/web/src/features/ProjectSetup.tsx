@@ -6,6 +6,7 @@ import { api, type Schema } from '@/lib/api';
 import { useStore } from '@/lib/store';
 import { CreativePlanProgress } from './CreativePlanProgress';
 import { useCreativeAction } from './CreativePanels';
+import { ProjectPlanPreview } from './ProjectPlanPreview';
 import { StoryInspirations } from './StoryInspirations';
 
 type SourceKind = NonNullable<Schema['CreativeSource']['kind']>;
@@ -18,24 +19,6 @@ function Step({ number, title, children }: { number: string; title: string; chil
         <span className="font-mono text-xs text-accent-soft">{number}</span>{title}
       </h3>
       <div className="min-w-0">{children}</div>
-    </div>
-  );
-}
-
-function AssetChecklist({ title, assets }: { title: string; assets: Schema['AssetDraft'][] }) {
-  return (
-    <div className="min-w-0 rounded-card border border-stroke/25 bg-panel-2/30 p-3">
-      <h4 className="text-xs font-medium">{title} <span className="ml-1 text-muted">{assets.length}</span></h4>
-      {assets.length ? (
-        <ul className="mt-2 max-h-64 divide-y divide-stroke/15 overflow-auto scroll-thin">
-          {assets.map((asset) => (
-            <li key={asset.name} className="py-2 text-xs leading-5">
-              <p className="break-words font-medium">{asset.name}</p>
-              {asset.description && <p className="break-words text-muted">{asset.description}</p>}
-            </li>
-          ))}
-        </ul>
-      ) : <p className="mt-2 text-xs text-muted">这份草案没有提议{title}。</p>}
     </div>
   );
 }
@@ -181,32 +164,7 @@ export function ProjectSetup({ projectId, hasEpisodes }: { projectId: string; ha
             snapshot={project.data?.planPreviewText ?? undefined} />
         )}
         {canReview && preview.isPending && <p role="status" className="mt-3 text-xs text-muted">正在读取草案…</p>}
-        {canReview && draft && (
-          <div className="mt-4 space-y-3">
-            <h4 className="text-xs font-medium">分集 <span className="ml-1 text-muted">{draft.episodes?.length ?? 0}</span></h4>
-            <ol className="max-h-80 space-y-2 overflow-auto scroll-thin">
-              {draft.episodes?.map((episode, index) => (
-                <li key={index} className="rounded-card border border-stroke/25 bg-panel-2/20 p-3 text-xs leading-5">
-                  <p className="font-medium">{index + 1}. {episode.title}</p>
-                  <p className="mt-1 whitespace-pre-wrap break-words text-muted">{episode.summary}</p>
-                  <details className="mt-1 text-muted">
-                    <summary className="w-fit cursor-pointer hover:text-fg">{episode.story ? '审阅本集剧本' : '核对原文边界'}</summary>
-                    {episode.story
-                      ? <p className="mt-1 whitespace-pre-wrap break-words">{episode.story}</p>
-                      : <>
-                        <p className="mt-1 whitespace-pre-wrap break-words">开头　{episode.opening}</p>
-                        <p className="mt-1 whitespace-pre-wrap break-words">结尾　{episode.closing}</p>
-                      </>}
-                  </details>
-                </li>
-              ))}
-            </ol>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <AssetChecklist title="待出图角色" assets={draft.characters ?? []} />
-              <AssetChecklist title="待出图场景" assets={draft.scenes ?? []} />
-            </div>
-          </div>
-        )}
+        {canReview && draft && <div className="mt-4"><ProjectPlanPreview draft={draft} /></div>}
         {applied && <Badge tone="success">创作计划已确认</Badge>}
       </Step>
       {canReview && draft && (

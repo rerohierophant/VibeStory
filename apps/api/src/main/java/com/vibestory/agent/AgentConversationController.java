@@ -33,7 +33,12 @@ public class AgentConversationController {
 
     public record ChatInput(@NotNull UUID requestKey, @Size(max = 500) String instruction, @Positive Long projectId,
                             @Positive Long episodeId,
-                            @Size(max = 4) List<MultipartFile> images) {}
+                            @Size(max = 4) List<MultipartFile> images,
+                            @Size(max = 6) List<@Size(max = 48) String> referenceKeys) {
+        ChatInput(UUID requestKey, String instruction, Long projectId, Long episodeId, List<MultipartFile> images) {
+            this(requestKey, instruction, projectId, episodeId, images, List.of());
+        }
+    }
 
     @GetMapping
     List<AgentConversations.ConversationHistoryItem> history(@AuthenticationPrincipal Viewer viewer) {
@@ -45,13 +50,25 @@ public class AgentConversationController {
         return conversations.transcript(viewer.id(), id);
     }
 
+    @GetMapping("/{id}/context")
+    AgentContextManager.ContextUsage context(@AuthenticationPrincipal Viewer viewer, @PathVariable UUID id,
+                                            @RequestParam(required=false) @Positive Long projectId,
+                                            @RequestParam(required=false) @Positive Long episodeId) {
+        return conversations.context(viewer.id(),id,projectId,episodeId);
+    }
+
     @PostMapping(value = "/{id}/messages", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     AgentConversations.Transcript send(@AuthenticationPrincipal Viewer viewer, @PathVariable UUID id,
                                        @Valid @ModelAttribute ChatInput input) {
         return conversations.send(viewer.id(), id, input);
     }
 
-    public record ReplyEvent(String type, UUID executionId, String text, AgentConversations.Transcript transcript, Integer status) {}
+    public record ReplyEvent(String type, UUID executionId, String text, AgentConversations.Transcript transcript,
+                             Integer status, AgentRuntime.Execution execution, String activeTool) {
+        ReplyEvent(String type, UUID executionId, String text, AgentConversations.Transcript transcript, Integer status) {
+            this(type, executionId, text, transcript, status, null, null);
+        }
+    }
 
     @PostMapping(value = "/{id}/messages/stream", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = NDJSON)
     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200", description = "逐行输出回复事件",
@@ -63,7 +80,8 @@ public class AgentConversationController {
         try {
             var transcript = conversations.send(viewer.id(), id, input,
                 (run, snapshot) -> events.write(new ReplyEvent("start", run, null, snapshot, null)),
-                text -> events.write(new ReplyEvent(text.isEmpty() ? "reset" : "delta", null, text, null, null)));
+                text -> events.write(new ReplyEvent(text.isEmpty() ? "reset" : "delta", null, text, null, null)),
+                (execution, tool) -> events.write(new ReplyEvent("progress", execution.id(), null, null, null, execution, tool)));
             events.write(new ReplyEvent("complete", null, null, transcript, null));
         } catch (ApiException error) {
             if (!response.isCommitted()) throw error;

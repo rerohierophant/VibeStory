@@ -20,6 +20,7 @@ import java.util.stream.Collectors;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
@@ -30,7 +31,8 @@ public class AgentConversations {
     public record ConversationHistoryItem(UUID id, String title, OffsetDateTime updatedAt,
                                           String projectId, String episodeId, Integer episodeIndex) {}
     public record Attachment(String id, String name, String url) {}
-    public record ChatMessage(String id, String instruction, String projectId, String episodeId, List<Attachment> images, AgentResult result,
+    public record ChatMessage(String id, String instruction, String projectId, String episodeId, List<Attachment> images,
+                              List<AgentReferences.Reference> references, AgentResult result,
                               State proposalState, String imageTaskId, AgentWorkflows.Workflow workflow,
                               String suggestedInstruction, String error, AgentRuntime.Execution execution) {}
     public record Transcript(Conversation conversation, List<ChatMessage> messages) {}
@@ -43,12 +45,13 @@ public class AgentConversations {
     private final AgentWorkflows workflows;
     private final CreativeWorkflows creative;
     private final AgentRuntime runtime;
+    private final AgentReferences references;
     private final ScopeGuard scope;
     private final TransactionTemplate transactions;
 
     public AgentConversations(DSLContext db, ObjectMapper json, ReferenceImage referenceImage,
                               AgentWorkflows workflows, CreativeWorkflows creative,
-                              ScopeGuard scope, TransactionTemplate transactions, AgentRuntime runtime) {
+                              ScopeGuard scope, TransactionTemplate transactions, AgentRuntime runtime, AgentReferences references) {
         this.db = db;
         this.json = json;
         this.referenceImage = referenceImage;
@@ -57,6 +60,7 @@ public class AgentConversations {
         this.scope = scope;
         this.transactions = transactions;
         this.runtime = runtime;
+        this.references = references;
     }
 
     @Transactional(readOnly = true)
@@ -85,6 +89,14 @@ public class AgentConversations {
         return transcript(require(user, id, false));
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public AgentContextManager.ContextUsage context(long user, UUID id, Long project, Long episode) {
+        var owner = db.fetchOptional("select user_id from agent_conversation where id=?", id).map(r -> r.get(0, Long.class));
+        if (owner.isPresent() && owner.get() != user) throw ApiException.notFound();
+        creative.requireConversationScope(id, episode);
+        return runtime.contextUsage(user,id,project,episode);
+    }
+
     @Transactional(readOnly = true)
     public Image image(long user, long id) {
         var row = db.fetchOne("""
@@ -105,10 +117,11 @@ public class AgentConversations {
     }
 
     public Transcript send(long user, UUID id, ChatInput input) {
-        return send(user, id, input, null, null);
+        return send(user, id, input, null, null, null);
     }
 
-    Transcript send(long user, UUID id, ChatInput input, BiConsumer<UUID, Transcript> started, Consumer<String> delta) {
+    Transcript send(long user, UUID id, ChatInput input, BiConsumer<UUID, Transcript> started, Consumer<String> delta,
+                    BiConsumer<AgentRuntime.Execution, String> progress) {
         creative.requireConversationScope(id, input.episodeId());
         if (input.projectId() != null) scope.personalProject(user, input.projectId());
         if (input.episodeId() != null) scope.personalEpisode(user, input.episodeId());
@@ -116,6 +129,10 @@ public class AgentConversations {
         TextInput.validate(instruction, 2000, "对话消息");
         var files = input.images() == null ? List.<MultipartFile>of() : input.images();
         if (instruction.isEmpty() && files.isEmpty()) throw ApiException.badRequest("请输入消息或添加图片");
+        boolean hasReferences = input.referenceKeys() != null && !input.referenceKeys().isEmpty();
+        if (hasReferences && instruction.isEmpty()) throw ApiException.badRequest("请补充引用素材的用途");
+        if (AgentContextManager.isCompact(instruction) && (!files.isEmpty() || hasReferences))
+            throw ApiException.badRequest("请单独发送 /compact");
         if (files.size() > 4 || files.stream().mapToLong(MultipartFile::getSize).sum() > 5 * 1024 * 1024)
             throw ApiException.badRequest("每条消息最多上传 4 张图片，合计不超过 5 MiB");
         var uploads = files.stream().map(file -> {
@@ -138,9 +155,11 @@ public class AgentConversations {
 
         UUID execution = null;
         if (uploads.isEmpty()) {
-            execution = runtime.startMain(user, id, new ChatInput(input.requestKey(), instruction, input.projectId(), input.episodeId(), List.of()));
+            execution = runtime.startMain(user, id,
+                new ChatInput(input.requestKey(), instruction, input.projectId(), input.episodeId(), List.of(), input.referenceKeys()));
             UUID run = execution;
-            runtime.driveWithReply(run, started == null ? null : () -> started.accept(run, transcript(user, id)), delta);
+            runtime.driveWithReply(run, started == null ? null
+                : new AgentRuntime.ReplyObserver(() -> started.accept(run, transcript(user, id)), delta, progress));
         }
         UUID run = execution;
         return transactions.execute(status -> save(user, id, input, instruction, uploads, null, null, run));
@@ -148,10 +167,12 @@ public class AgentConversations {
 
     private Transcript save(long user, UUID id, ChatInput input, String instruction, List<Upload> uploads,
                             String suggestion, String rejection, UUID execution) {
+        Long projectId = input.projectId();
         if (input.episodeId() != null) {
             long project = scope.lockEpisode(user, input.episodeId());
             scope.personalEpisode(user, input.episodeId());
             if (input.projectId() != null && input.projectId() != project) throw ApiException.notFound();
+            projectId = project;
         } else if (input.projectId() != null) {
             scope.lockProject(user, input.projectId());
             scope.personalProject(user, input.projectId());
@@ -178,9 +199,11 @@ public class AgentConversations {
             result = AgentResult.note(null, "图片已保存到此会话。需要操作工作台时，请另发一条文字指令。", List.of());
         }
         long messageId = db.fetchOne("""
-            insert into agent_chat_message(conversation_id, request_key, instruction, project_id, episode_id, result, suggested_instruction, error, agent_run_id)
-            values (?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?) returning id
-            """, id, input.requestKey(), instruction, input.projectId(), input.episodeId(), encode(result), suggestion, rejection, execution).get(0, Long.class);
+            insert into agent_chat_message(conversation_id, request_key, instruction, project_id, episode_id, result,
+                suggested_instruction, error, agent_run_id, asset_references)
+            values (?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?::jsonb) returning id
+            """, id, input.requestKey(), instruction, input.projectId(), input.episodeId(), encode(result), suggestion, rejection, execution,
+            references.encode(references.resolve(user, projectId, input.referenceKeys()))).get(0, Long.class);
         for (var upload : uploads) {
             db.execute("insert into agent_chat_image(message_id, name, media_type, content) values (?, ?, ?, ?)",
                 messageId, upload.name(), upload.image().mediaType(), upload.image().bytes());
@@ -190,6 +213,7 @@ public class AgentConversations {
     }
 
     private void checkReplay(Record previous, ChatInput input, String instruction, List<Upload> uploads) {
+        references.checkReplay(previous.get("asset_references", String.class), input.referenceKeys());
         var saved = db.fetch("select name, media_type, content from agent_chat_image where message_id = ? order by id",
             previous.get("id", Long.class));
         if (!instruction.equals(previous.get("instruction", String.class))
@@ -240,7 +264,8 @@ public class AgentConversations {
                 var execution = runId == null ? null : runtime.view(row.get("user_id", Long.class), runId);
                 var currentResult = runId == null ? null : runtime.result(row.get("user_id", Long.class), runId);
                 return new ChatMessage(Long.toString(id), message.get("instruction", String.class), message.get("project_id", String.class),
-                    message.get("episode_id", String.class), images, currentResult == null ? decode(message.get("result", String.class)) : currentResult,
+                    message.get("episode_id", String.class), images, references.read(message.get("asset_references", String.class)),
+                    currentResult == null ? decode(message.get("result", String.class)) : currentResult,
                     state == null ? null : State.valueOf(state), message.get("image_task_id", String.class),
                     runs.get(message.get("request_key", UUID.class)), message.get("suggested_instruction", String.class),
                     execution != null && execution.error() != null ? execution.error() : message.get("error", String.class),

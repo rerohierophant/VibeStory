@@ -29,6 +29,17 @@ class MockAgentPolicy {
         if(role.equals("COMPACT")) return summarize(messages);
         String instruction="";
         for(var message:messages) if(message.path("role").asText().equals("user")) instruction=message.path("content").asText();
+        JsonNode references = json.createArrayNode();
+        int separator = instruction.lastIndexOf(AgentReferences.PROMPT_SEPARATOR);
+        if (role.equals("MAIN") && separator >= 0) {
+            try {
+                var selected = json.readTree(instruction.substring(separator + AgentReferences.PROMPT_SEPARATOR.length()));
+                if (selected.isArray()) {
+                    references = selected;
+                    instruction = instruction.substring(0, separator);
+                }
+            } catch (java.io.IOException ignored) { }
+        }
         var byCall=new java.util.LinkedHashMap<String,JsonNode>();
         for(var message:messages) if(message.path("role").asText().equals("assistant") && message.path("content").asText().startsWith("{\"kind\":\"context_summary\"")) {
             try {
@@ -66,7 +77,24 @@ class MockAgentPolicy {
             return call("load_skill", Map.of("id", skill));
         if (!role.equals("MAIN")) return child(role, instruction, results);
         if (find(results, "get_status") == null) return call("get_status", Map.of());
-        var image = imageRequest(instruction, results);
+        var scriptResult = find(results, "episode_script");
+        if (scriptResult != null) return done(scriptResult.path("error").path("message").asText());
+        if (instruction.matches("(?s).*(?:刚才|刚写|上一条回复).*(?:保存|存到|写入|写进|用作正文).*"))
+            return call("episode_script", Map.of("action", "SAVE_REPLY"));
+        if (instruction.matches("(?s).*(?:开场|按设定|原创).*(?:保存|存到|写入|写进|填上).*"))
+            return call("episode_script", Map.of("action", "WRITE", "brief", instruction));
+        if (AgentTools.requestsContinuation(instruction) && (AgentTools.requestsNewEpisode(instruction)
+                || instruction.matches("(?s).*(?:上一集|上集|前一集|上回|上一话).*"))) {
+            if (find(results, "get_status").path("data").path("message").asText().equals("请先选择项目或分集"))
+                return done("请先打开要续写的项目");
+            var count = java.util.regex.Pattern.compile("(\\d{1,3})\\s*(?:个)?\\s*(?:分镜|镜头|镜)").matcher(instruction);
+            var title = java.util.regex.Pattern.compile("(?:叫|名为)《([^》]+)》").matcher(instruction);
+            return call("episode_script", Map.of("action", "CONTINUE", "output", "SCRIPT_AND_SHOTS",
+                "target", AgentTools.requestsNewEpisode(instruction) ? "APPEND" : "CURRENT",
+                "title", title.find() ? title.group(1) : "",
+                "shotCount", count.find() ? Integer.parseInt(count.group(1)) : 0));
+        }
+        var image = imageRequest(instruction, results, references);
         if (image != null) return image;
         var author = java.util.regex.Pattern.compile("(?is)^(?:新增|创建|修改|保存)\\s*(?:Skill|技能)\\s*《([a-z0-9-]+)》[：:]\\s*([\\s\\S]+)$").matcher(instruction);
         if (author.matches()) {
@@ -122,7 +150,13 @@ class MockAgentPolicy {
         return call("execute_action", Map.of("instruction", instruction));
     }
 
-    private JsonNode imageRequest(String instruction, List<JsonNode> results) {
+    private JsonNode imageRequest(String instruction, List<JsonNode> results, JsonNode references) {
+        var linkedAssets = references.valueStream().filter(reference -> !reference.path("kind").asText().equals("RECIPE")).toList();
+        JsonNode referencedAsset = linkedAssets.size() == 1 && instruction.matches("(?s)^(?:请)?(?:生成|给它生成)(?:一版|一张)?参考图.*")
+            ? linkedAssets.getFirst() : null;
+        boolean linkedRecipe = references.valueStream().anyMatch(reference -> reference.path("kind").asText().equals("RECIPE"));
+        if (linkedRecipe && instruction.matches("^(?:请)?给第\\s*[1-9][0-9]*\\s*镜生成分镜图[。！!]?$"))
+            instruction = instruction.replaceFirst("^(?:请)?给第\\s*([1-9][0-9]*)\\s*镜生成分镜图.*$", "生成第$1镜分镜图：使用所选配方");
         var shot = java.util.regex.Pattern.compile("^(纠正|重画|生成)第\\s*([1-9][0-9]*)\\s*镜(?:分镜图)?[：:,，]\\s*(.+)$", java.util.regex.Pattern.DOTALL).matcher(instruction);
         var asset = java.util.regex.Pattern.compile("^(纠正|重画|生成)(角色|场景)《([^》]+)》[：:,，]\\s*(.+)$", java.util.regex.Pattern.DOTALL).matcher(instruction);
         var evaluation = java.util.regex.Pattern.compile("^(满意|不满意)第\\s*([1-9][0-9]*)\\s*镜(?:[，,].*)?$", java.util.regex.Pattern.DOTALL).matcher(instruction);
@@ -135,12 +169,13 @@ class MockAgentPolicy {
         boolean isAssetEvaluation = assetEvaluation.matches();
         boolean isEvaluation = evaluation.matches() || isAssetEvaluation;
         boolean isRecipe = saveRecipe.matches();
-        if (!isShot && !isAsset && !isEvaluation && !isRecipe) return null;
+        if (!isShot && !isAsset && !isEvaluation && !isRecipe && referencedAsset == null) return null;
         if (results.stream().noneMatch(r -> r.path("tool").asText().equals("load_skill") && r.path("data").path("id").asText().equals("image-learning")))
             return call("load_skill", Map.of("id", "image-learning"));
         String assetKind = isRecipe ? saveRecipe.group(2) : isAsset ? asset.group(2) : isAssetEvaluation ? assetEvaluation.group(2) : null;
-        String type = assetKind == null ? "SHOT" : assetKind.equals("角色") ? "CHARACTER" : "SCENE";
-        String target = isRecipe ? saveRecipe.group(assetKind == null ? 1 : 3)
+        String type = referencedAsset != null ? referencedAsset.path("kind").asText()
+            : assetKind == null ? "SHOT" : assetKind.equals("角色") ? "CHARACTER" : "SCENE";
+        String target = referencedAsset != null ? "id:" + referencedAsset.path("id").asText() : isRecipe ? saveRecipe.group(assetKind == null ? 1 : 3)
             : isAsset ? asset.group(3) : isShot ? shot.group(2) : isAssetEvaluation ? assetEvaluation.group(3) : evaluation.group(2);
         var context = find(results, "get_image_context");
         if (context == null) return call("get_image_context", Map.of("targetType", type, "target", target));
@@ -176,15 +211,29 @@ class MockAgentPolicy {
         }
         var made = find(results, "generate_image");
         if (made != null) return done(made.path("ok").asBoolean() ? "已提交图片候选，请生成完成后比较和评价。" : made.path("error").path("message").asText());
-        boolean correction = !(isAsset ? asset.group(1) : shot.group(1)).equals("生成");
+        boolean correction = referencedAsset == null && !(isAsset ? asset.group(1) : shot.group(1)).equals("生成");
         var example = data.path("examples").path(0);
         for (var candidate : data.path("examples")) {
             if (candidate.path("selected").asBoolean()) { example = candidate; break; }
         }
         if (correction && example.isMissingNode()) return done("请先生成一张图片，再指定要纠正的结果。");
+        var recipe = references.valueStream().filter(reference -> reference.path("kind").asText().equals("RECIPE")
+            && reference.path("targetType").asText().equals(type)).findFirst();
+        var parameters = new java.util.LinkedHashMap<String, String>();
+        if (recipe.isPresent()) {
+            var slots = java.util.regex.Pattern.compile("\\{\\{([a-z][a-z0-9_]{0,31})}}")
+                .matcher(recipe.get().path("description").asText());
+            while (slots.find()) {
+                String slot = slots.group(1);
+                var value = java.util.regex.Pattern.compile("\\b" + slot + "\\s*=\\s*([^，,；;\\n]+)").matcher(instruction);
+                if (!value.find()) return done("请填写配方参数 " + slot + "。");
+                parameters.put(slot, value.group(1).strip());
+            }
+        }
         return call("generate_image", Map.of("targetType", type, "targetId", data.path("targetId").asText(),
-            "sourceTaskId", correction ? example.path("taskId").asText() : "", "instruction", isAsset ? asset.group(4) : shot.group(3),
-            "recipeVersionId", "", "parameters", Map.of()));
+            "sourceTaskId", correction ? example.path("taskId").asText() : "",
+            "instruction", referencedAsset != null ? instruction : isAsset ? asset.group(4) : shot.group(3),
+            "recipeVersionId", recipe.map(item -> item.path("id").asText()).orElse(""), "parameters", parameters));
     }
 
     private JsonNode child(String role, String instruction, List<JsonNode> results) throws InterruptedException {
@@ -194,6 +243,21 @@ class MockAgentPolicy {
         if (previous == null) return call("read_previous", Map.of());
         var source = input.path("data");
         if (role.equals("SCRIPT")) {
+            if (source.has("brief")) {
+                String script = "【第一场】内景 · 夜\n主角看见一件不该出现在这里的物品，停下来核对上面的日期。\n"
+                    + "【第二场】门口 · 夜\n门外有人喊出主角的名字。主角握住把手，等声音再次响起。";
+                return call("submit_draft", Map.of("draft", Map.of("script", script, "summary", "已完成两场开场剧本")));
+            }
+            if (source.has("previousEpisode")) {
+                String ending = source.path("previousEpisode").asText().strip();
+                int tail = Math.max(0, ending.codePointCount(0, ending.length()) - 24);
+                String script = "上回的结尾浮现在主角脑海：" + ending.substring(ending.offsetByCodePoints(0, tail)) + "\n"
+                    + "次日清晨，主角沿着昨夜的路线回到现场。\n"
+                    + "一张陌生的纸条从门缝里滑落。\n"
+                    + "主角对照昨晚的线索，认出了纸条上的记号。\n"
+                    + "远处传来脚步声，主角攥紧纸条，循声走去。";
+                return call("submit_draft", Map.of("draft", Map.of("script", script, "summary", "已承接上一集结尾续写")));
+            }
             String prior = previous.path("data").path("script").asText();
             String script = prior.isBlank() ? source.path("source").asText() : prior;
             return call("submit_draft", Map.of("draft", Map.of("script", script,
@@ -203,7 +267,14 @@ class MockAgentPolicy {
         source.path("scenes").forEach(s -> scenes.add(new TextProvider.SceneOption(s.asText(), null)));
         var generated = text.generate(new TextProvider.Input("BREAKDOWN", source.path("episodeId").asLong(), "mock",
             config.baseUrl(), config.model(), "agent-loop-mock-v1", 0, 0, source.path("script").asText(), scenes, config.maxTokens(), true));
-        return call("submit_draft", Map.of("draft", Map.of("shots", generated.shots())));
+        var shots = generated.shots();
+        int count = source.path("requestedShotCount").asInt();
+        if (count > 0 && !shots.isEmpty() && count != shots.size()) {
+            var sized = new ArrayList<TextProvider.ShotDraft>(count);
+            for (int i = 0; i < count; i++) sized.add(shots.get(i * shots.size() / count));
+            shots = List.copyOf(sized);
+        }
+        return call("submit_draft", Map.of("draft", Map.of("shots", shots)));
     }
 
     private JsonNode summarize(JsonNode messages) {

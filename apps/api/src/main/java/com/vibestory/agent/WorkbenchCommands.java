@@ -51,12 +51,12 @@ public class WorkbenchCommands {
     }
 
     private String projectNext(CreativeWorkflows.CreativeProject project) {
-        if (project.source() == null) return "请先在项目概览导入剧本或输入故事想法";
+        if (project.source() == null) return "告诉我故事想法，我可以在当前项目规划分集";
         if (project.plan() == null || !project.plan().current()) return "原文已就绪，可说「规划项目分集」";
         var plan = project.plan();
         return switch (plan.state()) {
             case QUEUED, RUNNING -> "正在规划项目分集";
-            case READY -> plan.summary() + "。请在项目概览审阅，或说「确认分集草案 " + plan.id() + "」";
+            case READY -> plan.summary() + "。可以说「审阅分集草案」";
             case FAILED, UNKNOWN -> plan.error();
             case APPLIED -> "分集已创建，请打开要继续创作的一集";
         };

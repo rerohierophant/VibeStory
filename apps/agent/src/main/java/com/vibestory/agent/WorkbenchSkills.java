@@ -30,8 +30,11 @@ public final class WorkbenchSkills {
     public enum Action {
         START_SHORT_DRAMA(Skill.STORY, true, "帮我做个雨夜悬疑主题的短剧",
             "(?:帮我\\s*)?(?:做|创作|制作|策划)\\s*(?:一部|一个|部|个)?\\s*(.{1,120}?)\\s*(?:主题(?:的)?|题材(?:的)?|的)?\\s*短剧"),
+        START_PROJECT_IDEA(Skill.STORY, true, "故事想法：一名夜班店员发现，最后一位顾客来自明天",
+            "(?:我的)?故事想法[：:]\\s*([\\s\\S]+)"),
         PLAN_PROJECT(Skill.STORY, true, "规划项目分集", "规划项目分集" + REVISION),
-        ACCEPT_EPISODE_PLAN(Skill.STORY, true, "确认分集草案（填写草案 ID）", "确认分集草案\\s+" + ARTIFACT),
+        REVIEW_EPISODE_PLAN(Skill.STORY, false, "审阅分集草案", "(?:审阅|查看)(?:项目)?分集草案"),
+        ACCEPT_EPISODE_PLAN(Skill.STORY, true, "确认分集草案", "确认(?:分集草案(?:\\s+" + ARTIFACT + ")?|分集与素材)"),
         PREPARE_SCRIPT(Skill.STORY, true, "整理本集剧本", "整理本集剧本" + REVISION),
         PLAN_STORYBOARD(Skill.SHOT, true, "规划本集分镜", "规划本集分镜" + REVISION),
         APPLY_STORYBOARD(Skill.SHOT, true, "应用分镜草案（填写草案 ID）", "应用分镜草案\\s+" + ARTIFACT),
@@ -51,6 +54,7 @@ public final class WorkbenchSkills {
         MISSING_VIDEOS(Skill.GENERATE, true, "给本集已选首帧且缺视频的镜头生成视频",
             "给(?:本集)?已选首帧且(?:缺|没有)视频的镜头生成视频"),
         GENERATE_SHOT(Skill.GENERATE, true, "给第 3 镜生成视频", "给" + NUMBER + "镜(?:头)?生成(分镜图|视频)"),
+        PREVIEW_VIDEOS(Skill.PROGRESS, false, "查看视频", "(?:查看|看|播放|打开|预览)(?:本集)?视频(?:预览)?|把(?:本集)?视频给我看看"),
         SELECT_FRAME(Skill.GENERATE, true, "选第 3 镜的第 2 张图做首帧，再生成视频",
             "选" + NUMBER + "镜(?:头)?的" + NUMBER + "张图(?:做|作为)首帧([，,]\\s*再生成视频)?"),
         PROBLEMS(Skill.PROGRESS, false, "哪些镜头没成功", "哪些镜头(?:没成功|生成失败了?)"),
@@ -93,7 +97,8 @@ public final class WorkbenchSkills {
         String text = instruction.strip().replaceFirst("^请\\s*", "");
         String withoutPunctuation = text.replaceFirst("[。！？!?]+$", "");
         for (Action action : Action.values()) {
-            var match = action.pattern.matcher(action == Action.SAVE_STORY || action == Action.DESCRIBE_SHOT ? text : withoutPunctuation);
+            var match = action.pattern.matcher(action == Action.SAVE_STORY || action == Action.DESCRIBE_SHOT
+                || action == Action.START_PROJECT_IDEA ? text : withoutPunctuation);
             if (match.matches()) return new Command(action, match.toMatchResult());
         }
         throw new IllegalArgumentException("暂时无法识别这条指令。可以说清楚要操作的对象和想做的事，例如「把第 3 镜改成近景」。");

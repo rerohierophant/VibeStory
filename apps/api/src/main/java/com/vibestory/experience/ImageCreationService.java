@@ -55,7 +55,8 @@ public class ImageCreationService {
         var target = experience.target(user, request.targetType(), request.targetId());
         long project = target.get("project_id", Long.class);
         var encoded = reference == null ? null : referenceImages.read(reference);
-        var parameters = request.parameters() == null ? Map.<String, String>of() : request.parameters();
+        var parameters = request.recipeVersionId() == null || request.parameters() == null
+            ? Map.<String, String>of() : request.parameters();
         var normalized = new Request(request.requestKey(), request.targetType(), request.targetId(), request.sourceTaskId(),
             request.instruction(), request.recipeVersionId(), parameters);
         String signature = signatures.of(encoded == null ? normalized : List.of(normalized, signatures.of(encoded).signature())).signature();

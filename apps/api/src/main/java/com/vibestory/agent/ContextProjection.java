@@ -125,6 +125,16 @@ final class ContextProjection {
         return view;
     }
 
+    ArrayNode foldConversation(ArrayNode canonical,int cut,JsonNode summary) {
+        var view=json.createArrayNode().add(canonical.get(0));
+        var memo=json.createObjectNode().put("kind","context_summary").put("referenceOnly",true);
+        memo.set("summary",summary);
+        memo.set("archive",json.createObjectNode().put("through",cut).put("readTool","read_history"));
+        view.add(json.createObjectNode().put("role","assistant").put("content",encode(memo)));
+        for(int i=cut;i<canonical.size();i++) view.add(canonical.get(i));
+        return view;
+    }
+
     JsonNode result(JsonNode message) {
         try { return json.readTree(message.path("content").asText()); }
         catch(java.io.IOException invalid) { throw new IllegalArgumentException("工具回执无效",invalid); }

@@ -4,12 +4,20 @@ import { Link, Outlet, useMatch, useNavigate } from 'react-router-dom';
 import { Button } from '@/components/Button';
 import { SidebarToggle } from '@/components/SidebarToggle';
 import { ExecutionRecord } from './AgentExecution';
-import { creativeRecipesKey } from './CreativeRecipes';
+import { AgentMarkdown } from './AgentMarkdown';
+import { useCreativeAction } from './CreativePanels';
+import { creativeRecipesKey, useCreativeRecipes } from './CreativeRecipes';
+import { ProjectPlanPreview } from './ProjectPlanPreview';
+import { mentionAt, referenceGroups, referenceLabels, type ReferenceOption } from './agentReferences';
+import { agentShortcuts, compactCommand } from './agentShortcuts';
 import { api, ApiError, type Schema } from '@/lib/api';
 import { sidebarWidth } from '@/lib/sidebar';
 import { useStore } from '@/lib/store';
 
 const fieldLabels: Record<string, string> = { shotSize: '景别', dialogue: '台词', description: '画面描述' };
+const referenceChip = 'inline-flex max-w-full flex-wrap items-center rounded-card bg-accent/10 px-2 py-0.5 text-xs leading-5 text-accent-soft';
+type ComposerOption = { text: string; path?: string; reference?: ReferenceOption };
+const isCompact = (value: string) => /^[/／]compact$/.test(value.trim());
 const paths = {
   sparkles: <>
     <path d="M10 3.5 12.2 9.8 18.5 12 12.2 14.2 10 20.5 7.8 14.2 1.5 12 7.8 9.8 10 3.5Z" />
@@ -91,7 +99,7 @@ function conversationSelectionKey(userId: string, projectId?: string, episodeId?
 function AgentConversation({ userId, projectId, episodeId, scope, open }: {
   userId: string; projectId?: string; episodeId?: string; scope?: string; open: boolean;
 }) {
-  const { projects, sendAgentMessage, decideShotEdit, confirmAgentWorkflow } = useStore();
+  const { projects, shots, characters, scenes, saving, sendAgentMessage, decideShotEdit, confirmAgentWorkflow } = useStore();
   const cache = useQueryClient();
   const navigate = useNavigate();
   const selectionKey = conversationSelectionKey(userId, projectId, episodeId);
@@ -108,17 +116,22 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
   });
   const [historyOpen, setHistoryOpen] = useState(false);
   const [draft, setDraft] = useState('');
-  const [skillsDismissed, setSkillsDismissed] = useState(false);
-  const [skillIndex, setSkillIndex] = useState(0);
+  const [references, setReferences] = useState<ReferenceOption[]>([]);
+  const [caret, setCaret] = useState(0);
+  const [menuDismissed, setMenuDismissed] = useState(false);
+  const [menuIndex, setMenuIndex] = useState(0);
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const [streamingReply, setStreamingReply] = useState<{ executionId: string; text: string }>();
+  const [liveExecution, setLiveExecution] = useState<{ execution: Schema['Execution']; activeTool?: string }>();
   const [error, setError] = useState('');
   const [staleProposal, setStaleProposal] = useState<string>();
   const composer = useRef<HTMLTextAreaElement>(null);
   const upload = useRef<HTMLInputElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const retry = useRef<{ key: string; projectId?: string; episodeId?: string }>(undefined);
+  const refreshedEpisodeRuns = useRef(new Set<string>());
 
   const historyKey = ['agent-conversations', userId];
   const transcriptKey = ['agent-transcript', userId, selection.id];
@@ -133,27 +146,80 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
     queryFn: ({ signal }) => api<Schema['Transcript']>(path, 'GET', undefined, signal),
     refetchInterval: query => open && query.state.data?.messages?.some(message =>
       ['WAITING_BREAKDOWN', 'WAITING_CONFIRMATION', 'GENERATING', 'PAUSED'].includes(message.workflow?.state ?? '')
-      || ['QUEUED', 'RUNNING', 'WAITING'].includes(message.execution?.state ?? '')) ? 1500 : false,
+      || (message.execution?.id !== streamingReply?.executionId
+        && ['QUEUED', 'RUNNING', 'WAITING'].includes(message.execution?.state ?? ''))) ? 1500 : false,
   });
   const messages = transcript.data?.messages ?? [];
-  const skillSearch = draft.trimStart().match(/^[/／]([^\n\r]*)$/u)?.[1];
-  const skillsOpen = skillSearch !== undefined && !skillsDismissed && open && !busy;
-  const skills = useQuery({
-    queryKey: ['agent-skills', userId], enabled: skillsOpen, staleTime: 5 * 60 * 1000,
-    queryFn: ({ signal }) => api<Schema['Entry'][]>('/api/agent/skills', 'GET', undefined, signal),
+  const matchesScope = (message: Schema['ChatMessage']) =>
+    (message.projectId ?? undefined) === projectId && (message.episodeId ?? undefined) === episodeId;
+  const showContextMeter = messages.some(message => matchesScope(message) && !isCompact(message.instruction ?? '')
+    && (message.execution ? message.execution.state === 'DONE' : !!message.result && !message.error));
+  const contextKey = ['agent-context', userId, selection.id, projectId, episodeId];
+  const contextParams = new URLSearchParams();
+  if (projectId) contextParams.set('projectId', projectId);
+  if (episodeId) contextParams.set('episodeId', episodeId);
+  const contextUsage = useQuery({
+    queryKey: contextKey, enabled: open && !useMain,
+    queryFn: ({ signal }) => api<Schema['ContextUsage']>(`${path}/context?${contextParams}`, 'GET', undefined, signal),
   });
-  const search = skillSearch?.trim().toLowerCase() ?? '';
-  const matches = skillsOpen ? (skills.data ?? []).flatMap(group => {
-    const groupMatches = `${group.label ?? ''} ${group.key ?? ''}`.toLowerCase().includes(search);
-    const examples = group.examples?.filter(example => groupMatches || example.toLowerCase().includes(search)) ?? [];
-    return examples.length ? [{ ...group, examples }] : [];
-  }) : [];
-  const options = matches.flatMap(group => group.examples);
-  const activeSkill = options.length ? `agent-skill-${Math.min(skillIndex, options.length - 1)}` : undefined;
+  useEffect(() => {
+    if (open && !useMain && transcript.dataUpdatedAt > 0)
+      void cache.invalidateQueries({ queryKey: ['agent-context', userId, selection.id, projectId, episodeId] });
+  }, [cache, episodeId, open, projectId, selection.id, transcript.dataUpdatedAt, useMain, userId]);
+  useEffect(() => {
+    if (saving || !projectId) return;
+    const completed = transcript.data?.messages?.filter(message => message.execution?.state === 'DONE'
+      && message.result?.projectId === projectId && message.execution.trace?.some(step => step.ok
+        && ['episode_script', 'continue_episode', 'create_empty_episode', 'rename_episode'].includes(step.tool ?? '')));
+    const ids = completed?.flatMap(message => message.execution?.id ? [message.execution.id] : []) ?? [];
+    const fresh = ids.filter(id => !refreshedEpisodeRuns.current.has(id));
+    if (!fresh.length) return;
+    fresh.forEach(id => refreshedEpisodeRuns.current.add(id));
+    void cache.invalidateQueries({ queryKey: ['workspace', userId, projectId] });
+  }, [cache, projectId, saving, transcript.data, userId]);
+  const compact = isCompact(draft);
+  const skillSearch = compact ? undefined : draft.trimStart().match(/^[/／]([^\n\r]*)$/u)?.[1];
+  const mention = skillSearch === undefined ? mentionAt(draft, caret) : undefined;
+  const menuVisible = !menuDismissed && open && !busy;
+  const skillsOpen = skillSearch !== undefined && menuVisible;
+  const referencesOpen = mention !== undefined && menuVisible;
+  const recipes = useCreativeRecipes(referencesOpen ? userId : undefined);
+  const projectCreative = useQuery({
+    queryKey: ['creative-project', userId, projectId], enabled: skillsOpen && !!projectId && !episodeId,
+    queryFn: ({ signal }) => api<Schema['CreativeProject']>(`/api/projects/${projectId}/creative`, 'GET', undefined, signal),
+  });
+  const episodeCreative = useQuery({
+    queryKey: ['creative-episode', userId, episodeId], enabled: skillsOpen && !!episodeId,
+    queryFn: ({ signal }) => api<Schema['CreativeEpisode']>(`/api/episodes/${episodeId}/creative`, 'GET', undefined, signal),
+  });
+  const shortcuts = skillsOpen ? agentShortcuts({
+    projectId, episodeId, projects, shots, characters, scenes,
+    projectCreative: projectCreative.isFetching || projectCreative.isError ? undefined : projectCreative.data,
+    episodeCreative: episodeCreative.isFetching || episodeCreative.isError ? undefined : episodeCreative.data,
+    canCompact: showContextMeter && contextUsage.data?.compactionEnabled === true,
+  }, skillSearch) : [];
+  const matches: { label: string; options: ComposerOption[] }[] = referencesOpen
+    ? referenceGroups(projectId, characters, scenes, recipes.data ?? [], references, mention.search)
+      .map(group => ({ label: group.label, options: group.options.map(reference => ({ text: reference.name, reference })) }))
+    : shortcuts;
+  const options = matches.flatMap(group => group.options);
+  const menuOpen = skillsOpen || referencesOpen;
+  const activeIndex = Math.min(menuIndex, options.length - 1);
+  const activeOption = options[activeIndex];
+  const activeMenuItem = activeOption ? `agent-menu-option-${activeIndex}` : undefined;
+  const canSend = !busy && !useMain && skillSearch === undefined && !referencesOpen
+    && (!!draft.trim() || !!files.length && !references.length);
 
   useEffect(() => {
-    if (activeSkill) document.getElementById(activeSkill)?.scrollIntoView({ block: 'nearest' });
-  }, [activeSkill]);
+    const option = activeMenuItem ? document.getElementById(activeMenuItem) : undefined;
+    const menu = option?.closest<HTMLElement>('[role="listbox"]');
+    if (option && menu) {
+      const { top, bottom } = option.getBoundingClientRect();
+      const bounds = menu.getBoundingClientRect();
+      if (top < bounds.top) menu.scrollTop += top - bounds.top;
+      else if (bottom > bounds.bottom) menu.scrollTop += bottom - bounds.bottom;
+    }
+  }, [activeMenuItem, activeOption?.text]);
 
   useEffect(() => {
     if (open && scroll.current) scroll.current.scrollTop = 0;
@@ -176,6 +242,8 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
     setSelection({ id: id ?? crypto.randomUUID(), saved: !!id });
     setHistoryOpen(false);
     setDraft('');
+    setReferences([]);
+    setCaret(0);
     setFiles([]);
     setError('');
     setStaleProposal(undefined);
@@ -211,16 +279,36 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
 
   function selectSkill(example: string) {
     setDraft(example);
-    setSkillIndex(0);
+    setCaret(example.length);
+    setMenuIndex(0);
     setError('');
     retry.current = undefined;
     composer.current?.focus();
   }
 
+  function chooseOption(option: ComposerOption) {
+    const { reference } = option;
+    if (reference && mention) {
+      setReferences(items => [...items, reference]);
+      setDraft(draft.slice(0, mention.start) + draft.slice(mention.end));
+      setCaret(mention.start);
+      setMenuIndex(0);
+      setError('');
+      retry.current = undefined;
+      requestAnimationFrame(() => composer.current?.setSelectionRange(mention.start, mention.start));
+    } else if (option.path) {
+      setDraft('');
+      retry.current = undefined;
+      navigate(option.path);
+    } else selectSkill(option.text);
+  }
+
   async function send(event: FormEvent) {
     event.preventDefault();
     const instruction = draft.trim();
-    if (busy || useMain || skillSearch !== undefined || (!instruction && !files.length) || !sendAgentMessage) return;
+    if (!canSend || !sendAgentMessage) return;
+    if (compact && (files.length || references.length)) { setError('请单独发送 /compact。'); return; }
+    if (compact && contextUsage.data?.compactionEnabled === false) { setError('当前未启用上下文压缩。'); return; }
     if (!retry.current || retry.current.projectId !== projectId || retry.current.episodeId !== episodeId) {
       retry.current = { key: crypto.randomUUID(), projectId, episodeId };
     }
@@ -231,8 +319,10 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
     if (projectId) body.append('projectId', projectId);
     if (episodeId) body.append('episodeId', episodeId);
     for (const file of files) body.append('images', file);
+    for (const reference of references) body.append('referenceKeys', reference.key);
 
     setBusy(true);
+    setCompacting(compact);
     setError('');
     try {
       const result = await sendAgentMessage(selection.id, requestKey, body, event => {
@@ -243,7 +333,11 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
           setSelection({ id: selection.id, saved: true });
           setStreamingReply({ executionId: event.executionId, text: '' });
           setDraft('');
+          setReferences([]);
+          setCaret(0);
           void cache.invalidateQueries({ queryKey: historyKey });
+        } else if (event.type === 'progress' && event.execution) {
+          setLiveExecution({ execution: event.execution, activeTool: event.activeTool });
         } else if (event.type === 'delta' || event.type === 'reset') {
           setStreamingReply(reply => reply && ({
             ...reply, text: event.type === 'reset' ? '' : reply.text + (event.text ?? ''),
@@ -259,12 +353,16 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
       setSelection({ id: selection.id, saved: true });
       retry.current = undefined;
       setDraft('');
+      setReferences([]);
+      setCaret(0);
       setFiles([]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '消息发送失败');
       void cache.invalidateQueries({ queryKey: transcriptKey });
     } finally {
       setStreamingReply(undefined);
+      setLiveExecution(undefined);
+      setCompacting(false);
       setBusy(false);
     }
   }
@@ -362,6 +460,11 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
                   {messages.map(message => (
                     <div key={message.id} className="space-y-3">
                       <div className="ml-auto w-fit max-w-[90%] space-y-2 rounded-panel rounded-br-md bg-panel-2/75 px-3 py-2.5">
+                        {!!message.references?.length && <div aria-label="已引用素材" className="flex flex-wrap gap-1.5">
+                          {message.references.map(reference => reference.kind && <span key={`${reference.kind}:${reference.id}`} className={referenceChip}>
+                            {referenceLabels[reference.kind]} · {reference.name}{reference.version != null && ` · v${reference.version}`}
+                          </span>)}
+                        </div>}
                         {!!message.images?.length && <div className="flex flex-wrap gap-2">
                           {message.images.map(image => (
                             <a key={image.id} href={image.url} target="_blank" rel="noreferrer" aria-label={`查看图片 ${image.name}`}>
@@ -374,16 +477,17 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
                       <div className="flex items-start gap-2.5">
                         <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-panel-2/60 text-muted"><Icon name="robot" /></span>
                         <div className="min-w-0 flex-1 pt-1">
+                          <ExecutionRecord
+                            execution={liveExecution && liveExecution.execution.id === message.execution?.id ? liveExecution.execution : message.execution}
+                            activeTool={liveExecution?.execution.id === message.execution?.id ? liveExecution?.activeTool : undefined}
+                            replying={!!streamingReply?.text && streamingReply.executionId === message.execution?.id} />
                           {streamingReply && streamingReply.executionId === message.execution?.id && streamingReply.text ? (
-                            <p data-testid="agent-streaming-reply" className="whitespace-pre-wrap break-words text-sm leading-6 text-fg">
-                              {streamingReply.text}
-                            </p>
+                            <AgentMarkdown text={streamingReply.text} streaming />
                           ) : <MessageReply message={message} userId={userId} open={open} busy={busy} staleProposal={staleProposal}
-                            matchingScope={(message.projectId ?? undefined) === projectId && (message.episodeId ?? undefined) === episodeId}
+                            matchingScope={matchesScope(message)}
                             onSuggestion={selectSkill} onConfirmWorkflow={id => void confirmWorkflow(id)}
                             onDecide={decision => void decide(message, decision)} onOpen={(project, episode, tab = 'story') =>
                               navigate(`/projects/${project}/episodes/${episode}/${tab}`)} />}
-                          <ExecutionRecord execution={message.execution} />
                         </div>
                       </div>
                     </div>
@@ -392,30 +496,56 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
               )}
           </div>
           <form onSubmit={send} className="relative shrink-0 border-t border-stroke/20 px-3 pt-3 pb-6">
-            {skillsOpen && <div className="absolute inset-x-3 bottom-full z-10 mb-2 rounded-panel border border-stroke/45 bg-panel shadow-xl"
+            {menuOpen && <div className="absolute inset-x-3 bottom-full z-10 mb-2 rounded-panel border border-stroke/45 bg-panel shadow-xl"
               onMouseDown={event => event.preventDefault()}>
-              <p className="px-3 pt-3 text-xs font-medium text-fg">技能快捷菜单</p>
-              {skills.isLoading ? <p role="status" className="p-3 text-xs text-muted">正在读取技能…</p>
-                : skills.isError && !skills.data ? <p role="alert" className="p-3 text-xs text-error-soft">读取失败，请重新输入 / 试试。</p>
-                : !options.length ? <p role="status" className="p-3 text-xs text-muted">没有匹配的技能</p> : null}
-              <div id="agent-skill-options" role="listbox" aria-label="技能示例" className="max-h-[min(18rem,45dvh)] overflow-y-auto px-2 pb-2 scroll-thin">
+              <p className="px-3 pt-3 text-xs font-medium text-fg">{referencesOpen ? '引用素材' : '快捷菜单'}</p>
+              {!options.length && <p role="status" className="p-3 text-xs text-muted">
+                {referencesOpen
+                  ? references.length >= 6 ? '每条消息最多引用 6 项' : recipes.isFetching ? '正在读取创作配方…'
+                    : recipes.isError ? '创作配方读取失败' : '没有可引用的匹配素材'
+                  : projectCreative.isFetching || episodeCreative.isFetching ? '正在读取工作台状态…'
+                    : skillSearch?.trim() ? '当前没有匹配的操作' : '当前没有可用的快捷操作'}
+              </p>}
+              <div id="agent-menu-options" role="listbox" aria-label={referencesOpen ? '引用素材' : '快捷操作'}
+                className="max-h-[min(18rem,45dvh)] overflow-y-auto px-2 pb-2 scroll-thin">
                 {matches.map(group => (
-                  <div key={group.key} role="group" aria-label={group.label} className="pt-2">
+                  <div key={group.label} role="group" aria-label={group.label} className="pt-2">
                     <p aria-hidden="true" className="px-2 pb-1 text-[11px] text-muted">{group.label}</p>
-                    {group.examples.map(example => {
-                      const id = `agent-skill-${options.indexOf(example)}`;
-                      return <button key={example} type="button" id={id} role="option" tabIndex={-1}
-                        aria-selected={id === activeSkill} onClick={() => selectSkill(example)}
+                    {group.options.map(option => {
+                      const id = `agent-menu-option-${options.indexOf(option)}`;
+                      return <button key={option.reference?.key ?? option.path ?? option.text} type="button" id={id} role="option" tabIndex={-1}
+                        aria-selected={id === activeMenuItem} onClick={() => chooseOption(option)}
                         className="block w-full rounded-card px-2 py-2 text-left text-sm leading-5 text-fg hover:bg-hover/40 aria-selected:bg-hover/55">
-                        {example}
+                        {!option.reference && option.text === compactCommand ? <>
+                          <span className="font-mono">{compactCommand}</span>{' '}<span className="ml-1 text-xs text-muted">压缩对话上下文</span>
+                        </> : <>
+                          {option.text}
+                          {option.reference?.detail && <span className="ml-2 text-xs text-muted">{option.reference.detail}</span>}
+                        </>}
                       </button>;
                     })}
                   </div>
                 ))}
+                {referencesOpen && !mention.search.trim() && recipes.data?.length === 0 && options.length > 0 &&
+                  <div role="group" aria-label="创作配方" className="pt-2">
+                    <p aria-hidden="true" className="px-2 pb-1 text-[11px] text-muted">创作配方</p>
+                    <p className="px-2 py-2 text-xs text-muted">暂无创作配方</p>
+                  </div>}
               </div>
             </div>}
             {error && <p role="alert" className="mb-2 text-sm text-error-soft">{error}</p>}
             <div className="space-y-2 rounded-panel border border-stroke/30 bg-panel-2/45 p-2.5 focus-within:border-stroke/75">
+              {!!references.length && <div aria-label="待发送引用" className="flex flex-wrap gap-1.5 px-1">
+                {references.map(reference => <span key={reference.key} className={referenceChip}>
+                  {referenceLabels[reference.kind]} · {reference.name}{reference.detail && ` · ${reference.detail}`}
+                  <button type="button" disabled={busy} aria-label={`移除引用 ${reference.name}`}
+                    onClick={() => {
+                      setReferences(items => items.filter(item => item.key !== reference.key));
+                      retry.current = undefined;
+                      setError('');
+                    }} className="ml-1 rounded px-1 text-accent-soft hover:bg-hover">×</button>
+                </span>)}
+              </div>}
               {!!files.length && <div aria-label="待发送图片" className="flex flex-wrap gap-2 px-1">
                 {files.map((file, index) => <PendingImage key={index} file={file} disabled={busy} onRemove={() => {
                   setFiles(items => items.filter((_, i) => i !== index));
@@ -424,36 +554,41 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
                 }} />)}
               </div>}
               <textarea ref={composer} aria-label="Agent 指令" value={draft} disabled={busy} maxLength={500} rows={2}
-                aria-controls={skillsOpen ? 'agent-skill-options' : undefined} aria-activedescendant={activeSkill}
-                placeholder="输入消息，输入 / 查看技能" className="block w-full resize-none bg-transparent px-1.5 py-1 text-sm leading-6 text-fg outline-none placeholder:text-muted/65"
+                aria-controls={menuOpen ? 'agent-menu-options' : undefined} aria-activedescendant={activeMenuItem}
+                placeholder="输入消息，@ 引用素材，/ 快捷操作" className="block w-full resize-none bg-transparent px-1.5 py-1 text-sm leading-6 text-fg outline-none placeholder:text-muted/65"
                 onChange={event => {
-                  setDraft(event.target.value); setSkillsDismissed(false); setSkillIndex(0); retry.current = undefined;
+                  setDraft(event.target.value); setCaret(event.target.selectionStart);
+                  setMenuDismissed(false); setMenuIndex(0); retry.current = undefined;
                 }}
-                onFocus={() => setSkillsDismissed(false)} onBlur={() => setSkillsDismissed(true)}
+                onSelect={event => setCaret(event.currentTarget.selectionStart)}
+                onFocus={() => setMenuDismissed(false)} onBlur={() => setMenuDismissed(true)}
                 onPaste={event => {
                   const pasted = Array.from(event.clipboardData.files);
                   if (pasted.length) { event.preventDefault(); attach(pasted); }
                 }}
                 onKeyDown={event => {
                   if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-                  if (skillsOpen && event.key === 'Escape') {
+                  if (menuOpen && event.key === 'Escape') {
                     event.preventDefault();
-                    setSkillsDismissed(true);
-                  } else if (skillsOpen && options.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+                    setMenuDismissed(true);
+                  } else if (menuOpen && options.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
                     event.preventDefault();
                     const step = event.key === 'ArrowDown' ? 1 : -1;
-                    setSkillIndex(index => (Math.min(index, options.length - 1) + step + options.length) % options.length);
+                    setMenuIndex(index => (Math.min(index, options.length - 1) + step + options.length) % options.length);
                   } else if (event.key === 'Enter' && !event.shiftKey) {
                     event.preventDefault();
-                    if (skillsOpen && options.length) selectSkill(options[Math.min(skillIndex, options.length - 1)]);
-                    else if (skillSearch === undefined) event.currentTarget.form?.requestSubmit();
+                    if (menuOpen && activeOption) chooseOption(activeOption);
+                    else if (canSend) event.currentTarget.form?.requestSubmit();
                   }
                 }} />
-              <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
                 <input type="file" ref={upload} hidden accept="image/png,image/jpeg" multiple aria-label="选择图片文件"
                   onChange={event => { attach(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; }} />
                 <IconButton icon="clip" label="添加图片" onClick={() => upload.current?.click()} disabled={busy} />
-                <button type="submit" aria-label="发送" title="发送" disabled={busy || useMain || skillSearch !== undefined || (!draft.trim() && !files.length)}
+                <div className="ml-auto">
+                  {showContextMeter && <ContextMeter usage={contextUsage.data} loading={contextUsage.isFetching} compacting={compacting} />}
+                </div>
+                <button type="submit" aria-label="发送" title="发送" disabled={!canSend}
                   className="grid size-9 place-items-center rounded-xl bg-accent text-white transition hover:brightness-110 disabled:opacity-35">
                   {busy ? <span aria-label="处理中" className="size-4 animate-spin rounded-full border-2 border-current border-r-transparent" /> : <Icon name="send" />}
                 </button>
@@ -463,6 +598,44 @@ function AgentConversation({ userId, projectId, episodeId, scope, open }: {
         </>
     </>
   );
+}
+
+function ContextMeter({ usage, loading, compacting }: { usage?: Schema['ContextUsage']; loading: boolean; compacting: boolean }) {
+  const { usedBytes, budgetBytes } = usage ?? {};
+  const pending = compacting || (usedBytes == null && loading);
+  const status = compacting ? '正在压缩上下文…' : loading ? '正在读取上下文…' : '上下文用量暂不可用';
+  const percent = budgetBytes ? 100 * (usedBytes ?? 0) / budgetBytes : 0;
+  const hasUsage = !pending && usedBytes != null && !!budgetBytes;
+  const used = Math.round(percent);
+  const remaining = Math.max(0, 100 - used);
+  const detail = `${used}% 已用（剩余 ${remaining}%）`;
+  const size = `${((usedBytes ?? 0) / 1024).toFixed(1)} / ${(budgetBytes ?? 0) / 1024} KiB`;
+
+  return <div className="group relative">
+    <div tabIndex={0} role={hasUsage ? 'meter' : 'img'} aria-label={hasUsage ? '上下文用量' : status}
+      aria-valuemin={hasUsage ? 0 : undefined} aria-valuemax={hasUsage ? budgetBytes : undefined}
+      aria-valuenow={hasUsage ? Math.min(usedBytes ?? 0, budgetBytes ?? 0) : undefined}
+      aria-valuetext={hasUsage ? `${detail}，${size}。含系统提示、技能目录和工具定义。` : undefined}
+      className="grid size-8 place-items-center rounded-full outline-none focus-visible:ring-1 focus-visible:ring-stroke">
+      <svg aria-hidden="true" viewBox="0 0 16 16" fill="none"
+        className={`size-4 text-muted ${pending ? 'motion-safe:animate-spin' : ''}`}>
+        <circle cx="8" cy="8" r="5.75" strokeWidth="2" className="stroke-stroke/50" />
+        {(pending || (hasUsage && percent > 0)) && <circle cx="8" cy="8" r="5.75" pathLength="100" stroke="currentColor"
+          strokeWidth="2" strokeLinecap="round" strokeDasharray={`${pending ? 25 : Math.min(percent, 100)} 100`} transform="rotate(-90 8 8)" />}
+      </svg>
+    </div>
+    {compacting && <span role="status" className="sr-only">{status}</span>}
+    <div role="tooltip" className="invisible absolute right-0 bottom-full z-20 w-max max-w-64 pb-2 group-hover:visible group-focus-within:visible">
+      <div className="space-y-1 rounded-card border border-stroke/40 bg-panel px-3 py-2 text-xs leading-5 shadow-xl">
+        {hasUsage ? <>
+          <p className="text-muted">上下文窗口</p>
+          <p className="font-medium tabular-nums text-fg">{detail}</p>
+          <p className="tabular-nums text-fg">{size}（压缩阈值）</p>
+          <p className="text-muted">新对话也包含系统提示、技能目录和工具定义。</p>
+        </> : <p className="text-muted">{status}</p>}
+      </div>
+    </div>
+  </div>;
 }
 
 function PendingImage({ file, disabled, onRemove }: { file: File; disabled: boolean; onRemove: () => void }) {
@@ -491,12 +664,20 @@ function displayResultText(text?: string) {
 function MessageReply({ message, userId, open, busy, staleProposal, matchingScope, onSuggestion, onConfirmWorkflow, onDecide, onOpen }: {
   message: Schema['ChatMessage']; userId: string; open: boolean; busy: boolean; staleProposal?: string;
   matchingScope: boolean; onSuggestion: (instruction: string) => void; onConfirmWorkflow: (id: string) => void;
-  onDecide: (decision: 'apply' | 'discard') => void; onOpen: (project: string, episode: string, tab?: 'story' | 'storyboard') => void;
+  onDecide: (decision: 'apply' | 'discard') => void; onOpen: (project: string, episode: string, tab?: 'story' | 'storyboard' | 'video') => void;
 }) {
-  if (message.error) return <p className="text-sm leading-6 text-error-soft">{message.error}</p>;
+  const result = message.result;
   if (message.workflow) {
     return <WorkflowReply workflow={message.workflow} busy={busy} onConfirm={onConfirmWorkflow} onOpen={onOpen} />;
   }
+  if (message.error) return <div className="space-y-2">
+    <AgentMarkdown text={result?.replyText} />
+    <p className="text-sm leading-6 text-error-soft">{message.error}</p>
+    {result?.projectId && result.episodeId && (
+      <Button type="button" variant="outline" size="sm" onClick={() => onOpen(result.projectId!, result.episodeId!)}>查看分集</Button>
+    )}
+  </div>;
+  const reply = <AgentMarkdown text={displayResultText(result?.replyText)} />;
   if (message.suggestedInstruction) {
     return <section aria-label="建议指令" className="space-y-2 rounded-panel border border-stroke/25 p-3 text-sm leading-6">
       <p className="text-muted">可以这样操作，请核对指令后发送。</p>
@@ -506,12 +687,13 @@ function MessageReply({ message, userId, open, busy, staleProposal, matchingScop
       {!matchingScope && <p className="text-xs text-muted">回到发送这条消息时的页面可使用此建议。</p>}
     </section>;
   }
-  const result = message.result;
-  if (!result) return ['QUEUED', 'RUNNING', 'WAITING'].includes(message.execution?.state ?? '')
-    ? <p className="text-sm text-muted" role="status">{message.execution?.message}</p> : null;
+  if (!result) return null;
   if (result.projectId && result.projectPlanId) {
-    return <ProjectPlanReply userId={userId} projectId={result.projectId} planId={result.projectPlanId}
-      message={result.message} open={open} />;
+    return <div className="space-y-2">
+      {reply}
+      <ProjectPlanReply userId={userId} projectId={result.projectId} planId={result.projectPlanId}
+        message={result.message} open={open} busy={busy} onOpen={onOpen} />
+    </div>;
   }
   const proposal = result.proposal;
   if (proposal) {
@@ -526,42 +708,58 @@ function MessageReply({ message, userId, open, busy, staleProposal, matchingScop
       <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => onDecide('discard')}>放弃</Button>
     </div>;
     else action = <p className="text-xs text-muted">该镜头已变更，提案不可应用。</p>;
-    return <section aria-label="改镜提案" className="space-y-3 rounded-panel border border-stroke/25 p-3">
-      <h3 className="text-sm font-medium text-fg">第 {proposal.shotNumber} 镜 · 改动预览</h3>
-      <dl className="space-y-3 text-sm [overflow-wrap:anywhere]">
-        {proposal.changes?.map(change => (
-          <div key={change.field} className="space-y-1">
-            <dt className="text-xs text-muted">{fieldLabels[change.field ?? ''] ?? change.field}</dt>
-            <dd className="whitespace-pre-wrap text-muted">修改前　{change.before}</dd>
-            <dd className="whitespace-pre-wrap text-fg">修改后　{change.after}</dd>
-          </div>
-        ))}
-      </dl>
-      {proposal.generateImage && state === 'PENDING' && <p className="text-xs text-muted">按新描述重新生成整张分镜图，作为新的候选。</p>}
-      {action}
-      {message.imageTaskId && <ImageTaskProgress id={message.imageTaskId} />}
-    </section>;
+    return <div className="space-y-2">
+      {reply}
+      <section aria-label="改镜提案" className="space-y-3 rounded-panel border border-stroke/25 p-3">
+        <h3 className="text-sm font-medium text-fg">第 {proposal.shotNumber} 镜 · 改动预览</h3>
+        <dl className="space-y-3 text-sm [overflow-wrap:anywhere]">
+          {proposal.changes?.map(change => (
+            <div key={change.field} className="space-y-1">
+              <dt className="text-xs text-muted">{fieldLabels[change.field ?? ''] ?? change.field}</dt>
+              <dd className="whitespace-pre-wrap text-muted">修改前　{change.before}</dd>
+              <dd className="whitespace-pre-wrap text-fg">修改后　{change.after}</dd>
+            </div>
+          ))}
+        </dl>
+        {proposal.generateImage && state === 'PENDING' && <p className="text-xs text-muted">按新描述重新生成整张分镜图，作为新的候选。</p>}
+        {action}
+        {message.imageTaskId && <ImageTaskProgress id={message.imageTaskId} />}
+      </section>
+    </div>;
   }
+  const continued = message.execution?.state === 'DONE' && message.execution.trace?.some(step =>
+    ['episode_script', 'continue_episode'].includes(step.tool ?? '') && step.ok && step.message?.includes('个分镜'));
+  const opensStoryboard = continued || (result.skill === 'GENERATE' && !result.videoPreview && !!result.batchId);
+  const visibleDetails = result.details?.filter(detail => !/^创作记录\s+[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(detail)) ?? [];
   return <section aria-label="指令结果" className="space-y-2 text-sm leading-6 text-fg">
-    <p role="status" className="whitespace-pre-wrap break-words">{displayResultText(result.message)}</p>
-    {result.taskId && <p className="text-xs text-muted">任务 {result.taskId}</p>}
+    {reply}
+    <AgentMarkdown text={displayResultText(result.message)} status />
     {result.batchId && <p className="text-xs text-muted">批次 {result.batchId}</p>}
-    {!!result.details?.length && <ul className="space-y-1 text-xs text-muted">
-      {result.details.map((detail, index) => <li key={index}>{displayResultText(detail)}</li>)}
+    {!!visibleDetails.length && <ul className="space-y-1 text-xs text-muted">
+      {visibleDetails.map((detail, index) => <li key={index}>{displayResultText(detail)}</li>)}
     </ul>}
     {result.projectId && result.episodeId && (
-      <Button type="button" variant="outline" size="sm" onClick={() => onOpen(result.projectId!, result.episodeId!)}>打开分集</Button>
+      <Button type="button" variant="outline" size="sm" onClick={() => onOpen(result.projectId!, result.episodeId!,
+        result.videoPreview ? 'video' : opensStoryboard ? 'storyboard' : 'story')}>
+        {result.videoPreview ? '打开视频预览' : opensStoryboard ? '查看分镜' : '打开分集'}
+      </Button>
     )}
   </section>;
 }
 
-function ProjectPlanReply({ userId, projectId, planId, message, open }: {
-  userId: string; projectId: string; planId: string; message?: string; open: boolean;
+function ProjectPlanReply({ userId, projectId, planId, message, open, busy, onOpen }: {
+  userId: string; projectId: string; planId: string; message?: string; open: boolean; busy: boolean;
+  onOpen: (project: string, episode: string) => void;
 }) {
+  const base = `/api/projects/${projectId}/creative`;
+  const key = ['creative-project', userId, projectId];
+  const [reviewing, setReviewing] = useState(false);
+  const { projects } = useStore();
+  const action = useCreativeAction(key);
   const plan = useQuery({
-    queryKey: ['creative-project', userId, projectId],
+    queryKey: key,
     enabled: open,
-    queryFn: ({ signal }) => api<Schema['CreativeProject']>(`/api/projects/${projectId}/creative`, 'GET', undefined, signal),
+    queryFn: ({ signal }) => api<Schema['CreativeProject']>(base, 'GET', undefined, signal),
     refetchInterval: query => {
       const plan = query.state.data?.plan;
       return open && plan?.id === planId && (plan.state === 'QUEUED' || plan.state === 'RUNNING') ? 1500 : false;
@@ -570,6 +768,12 @@ function ProjectPlanReply({ userId, projectId, planId, message, open }: {
   const current = plan.data?.plan;
   const isCurrent = current?.id === planId && current.current;
   const ready = isCurrent && current.state === 'READY';
+  const applied = isCurrent && current.state === 'APPLIED';
+  const preview = useQuery({
+    queryKey: [...key, 'plan', planId],
+    enabled: open && !!ready && reviewing,
+    queryFn: ({ signal }) => api<Schema['CreativePlanPreview']>(`${base}/plan/${planId}`, 'GET', undefined, signal),
+  });
   const status = plan.isError ? '暂时无法读取规划进度。'
     : !plan.data ? '正在读取规划进度…'
     : !isCurrent ? '项目的创作计划已更新。'
@@ -584,6 +788,26 @@ function ProjectPlanReply({ userId, projectId, planId, message, open }: {
     <p role="status">{status}</p>
     {isCurrent && current.error && <p className="text-xs text-error-soft">{current.error}</p>}
     {ready && current.summary && <p className="text-xs text-muted">{current.summary}</p>}
+    {ready && <details onToggle={event => setReviewing(event.currentTarget.open)}>
+      <summary className="w-fit cursor-pointer text-accent-soft hover:text-fg">审阅分集草案</summary>
+      <div className="mt-2 space-y-3">
+        {reviewing && preview.isPending && <p role="status" className="text-xs text-muted">正在读取草案…</p>}
+        {preview.data && <>
+          <ProjectPlanPreview draft={preview.data} />
+          <Button size="sm" disabled={busy || action.isPending}
+            onClick={() => action.mutate({ path: `${base}/plan/${planId}/accept` })}>确认分集与素材</Button>
+        </>}
+        {(action.error ?? preview.error) && <p role="alert" className="text-xs text-error-soft">{(action.error ?? preview.error)?.message}</p>}
+      </div>
+    </details>}
+    {applied && !!current.appliedIds?.length && <div className="flex flex-wrap gap-2">
+      {current.appliedIds.map((id, index) => {
+        const episode = projects.find(project => project.id === projectId)?.episodes.find(episode => episode.id === id);
+        return <Button key={id} size="sm" variant="outline" onClick={() => onOpen(projectId, id)}>
+          {current.appliedIds?.length === 1 ? '打开分集' : `打开《${episode?.title ?? preview.data?.episodes?.[index]?.title ?? `草案第 ${index + 1} 集`}》`}
+        </Button>;
+      })}
+    </div>}
     {!(plan.error instanceof ApiError && plan.error.status === 404) && (
       <Link to={`/projects/${projectId}`}
         className="inline-flex h-8 items-center rounded-card border border-stroke/40 px-3 text-xs font-medium text-fg transition hover:bg-hover/50">
