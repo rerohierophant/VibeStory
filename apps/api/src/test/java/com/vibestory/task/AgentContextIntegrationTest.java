@@ -130,8 +130,12 @@ class AgentContextIntegrationTest extends PostgresSupport {
 
     @Test void microCanFitWithoutAnySummaryCallOrDroppingMessages() throws Exception {
         UUID id=seed(20,0,900);
+        // Reserve history space separately from the current system prompt and tool catalog.
+        int baseBytes=db.fetchOne("select request from agent_model_call where run_id=? order by round desc limit 1",id)
+            .get(0,String.class).getBytes(StandardCharsets.UTF_8).length;
+        int messageCount=json.readTree(db.fetchOne("select messages from agent_run where id=?",id).get(0,String.class)).size();
         var policy=(ObjectNode)json.readTree(db.fetchOne("select context_policy from agent_run where id=?",id).get(0,String.class));
-        policy.put("toolResultBytes",4096).put("triggerBytes",24576).put("targetBytes",16384);
+        policy.put("toolResultBytes",4096).put("triggerBytes",baseBytes+16384).put("targetBytes",baseBytes+8192);
         db.execute("update agent_run set context_policy=?::jsonb where id=?",json.writeValueAsString(policy),id);
         runtime.drive(id);
         var view=runtime.view(alice.id(),id);
@@ -139,6 +143,9 @@ class AgentContextIntegrationTest extends PostgresSupport {
         assertThat(view.context().prunedResults()).isPositive();
         assertThat(view.context().compactions()).isZero();
         assertThat(view.context().summaryCalls()).isZero();
+        var request=json.readTree(db.fetchOne("select request from agent_model_call where run_id=? order by round desc limit 1",id).get(0,String.class));
+        assertThat(request.path("messages")).hasSize(messageCount);
+        assertPairs(request.path("messages"));
     }
 
     @Test void summaryCheckpointResumesWithoutRepeatingCompletedPartOrBusinessWrite() throws Exception {

@@ -10,11 +10,13 @@ import com.vibestory.task.InputSignature;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.jooq.DSLContext;
@@ -41,6 +43,10 @@ public class ImageExperience {
                            String prompt, ImageProvider.Learning learning, OffsetDateTime createdAt) {}
     @Schema(name = "ImageExample")
     public record Example(String taskId, String url, String prompt, boolean selected) {}
+    public record StoryboardImage(String imageId, int shotNumber, String url, String description, String scene,
+                                  String shotSize, String cameraMove, String projectStyle, String generationPrompt) {}
+    public record StoryboardSource(String imageId, int shotNumber) {}
+    public record StoryboardRecipe(Recipe recipe, List<StoryboardSource> sources) {}
     @Schema(name = "ImageExperienceContext")
     public record Context(TargetType targetType, String targetId, String name, List<Example> examples,
                           List<Creation> creations, List<Preference> preferences, List<Recipe> recipes,
@@ -86,6 +92,8 @@ public class ImageExperience {
             select t.id,t.input_snapshot from task t where t.user_id=? and t.project_id=? and t.target_type=? and t.target_id=?
             and t.type in ('IMAGE','ASSET_IMAGE') and t.status='SUCCEEDED'
             and not exists (select 1 from asset_version v where v.task_id=t.id and not v.visible_in_library)
+            and (exists(select 1 from shot_image i where i.task_id=t.id and i.status='READY' and i.deleted_at is null)
+                or exists(select 1 from asset_version v where v.task_id=t.id and v.visible_in_library))
             order by t.id desc limit 20
             """, user, project, type.name(), id).map(row -> {
                 long task = row.get("id", Long.class);
@@ -179,11 +187,56 @@ public class ImageExperience {
 
     @Transactional
     public Recipe saveRecipe(long user, SaveRecipe request) {
+        return saveRecipe(user, request, List.of());
+    }
+
+    @Transactional(readOnly = true)
+    public List<StoryboardImage> selectedStoryboardImages(long user, long project, long episode, int shotNumber) {
+        return selectedStoryboardRows(user, project, episode, shotNumber).map(row -> {
+            String id = row.get("image_id", String.class);
+            String snapshot = row.get("generation_input", String.class);
+            return new StoryboardImage(id, row.get("seq", Integer.class), "/api/shot-images/" + id + "/image",
+                row.get("description", String.class), row.get("scene_name", String.class), row.get("shot_size", String.class),
+                row.get("camera_move", String.class), row.get("project_style", String.class),
+                snapshot == null ? null : input(snapshot).prompt());
+        });
+    }
+
+    private org.jooq.Result<Record> selectedStoryboardRows(long user, long project, long episode, int shotNumber) {
+        scope.personalProject(user, project);
+        scope.personalEpisode(user, episode);
+        return db.fetch("""
+            select i.id as image_id, s.seq, s.description, s.scene_name, s.shot_size, s.camera_move,
+                   concat_ws(' · ',p.visual_type,nullif(p.style,'')) as project_style, t.input_snapshot as generation_input
+            from shot_image i join shot s on s.id=i.shot_id and s.episode_id=i.episode_id
+            join project p on p.id=s.project_id and p.user_id=s.user_id
+            left join task t on t.id=i.task_id and t.user_id=s.user_id and t.project_id=s.project_id
+                and t.episode_id=s.episode_id and t.type='IMAGE' and t.target_id=s.id and t.status='SUCCEEDED'
+            where s.user_id=? and s.project_id=? and s.episode_id=? and (?=0 or s.seq=?)
+              and i.selected and i.status='READY' and i.deleted_at is null order by s.seq
+            """, user, project, episode, shotNumber, shotNumber);
+    }
+
+    @Transactional
+    public StoryboardRecipe saveStoryboardRecipe(long user, long project, long episode, UUID requestKey,
+                                                  Set<String> imageIds, String name, String template) {
+        if (imageIds.isEmpty()) throw ApiException.badRequest("请选择要提炼配方的分镜图");
+        scope.lockProject(user, project);
+        var sources = selectedStoryboardRows(user, project, episode, 0).stream()
+            .filter(row -> imageIds.contains(row.get("image_id", String.class)))
+            .map(row -> new StoryboardSource(row.get("image_id", String.class), row.get("seq", Integer.class))).toList();
+        if (sources.size() != imageIds.size())
+            throw ApiException.conflict("有来源图不再是本集的选中图，请重新读取当前选图");
+        var request = new SaveRecipe(requestKey, null, 0, TargetType.SHOT, name, template, null);
+        return new StoryboardRecipe(saveRecipe(user, request, sources), sources);
+    }
+
+    private Recipe saveRecipe(long user, SaveRecipe request, List<StoryboardSource> sources) {
         lockUser(user);
         String name = TextInput.name(request.name(), "配方名称");
         String template = rule(request.template());
         slots(template);
-        String signature = signatures.of(request).signature();
+        String signature = signatures.of(sources.isEmpty() ? request : List.of(request, sources)).signature();
         var replay = db.fetchOne("select recipe_id,number,request_signature from image_recipe_version where user_id=? and request_key=?", user, request.requestKey());
         if (replay != null) {
             checkSignature(replay.get("request_signature", String.class), signature);
@@ -212,10 +265,13 @@ public class ImageExperience {
         if (!current.get("target_type", String.class).equals(request.targetType().name()) || !current.get("name", String.class).equals(name))
             throw ApiException.badRequest("配方名称和素材类型在版本间保持一致");
         int version = request.expectedVersion() + 1;
+        String storyboardSources = !sources.isEmpty() ? signatures.of(sources).json() : version == 1 ? "[]"
+            : db.fetchOne("select storyboard_sources from image_recipe_version where recipe_id=? and number=?", id, version - 1)
+                .get(0, String.class);
         db.execute("""
-            insert into image_recipe_version(id,recipe_id,user_id,number,template,origin_id,request_key,request_signature)
-            values (?,?,?,?,?,?,?,?)
-            """, UUID.randomUUID(), id, user, version, template, request.originId(), request.requestKey(), signature);
+            insert into image_recipe_version(id,recipe_id,user_id,number,template,origin_id,request_key,request_signature,storyboard_sources)
+            values (?,?,?,?,?,?,?,?,?::jsonb)
+            """, UUID.randomUUID(), id, user, version, template, request.originId(), request.requestKey(), signature, storyboardSources);
         db.execute("update image_recipe set version=? where id=?", version, id);
         return recipe(user, id);
     }
@@ -242,6 +298,40 @@ public class ImageExperience {
         if (row == null) throw ApiException.notFound();
         scope.personalProject(user, row.get("project_id", Long.class));
         return creation(row);
+    }
+
+    @Transactional
+    public Creation feedbackForTask(long user, long taskId, Decision decision) {
+        var task = db.fetchOne("""
+            select project_id,target_type,target_id,status from task
+            where id=? and user_id=? and type in ('IMAGE','ASSET_IMAGE')
+            """, taskId, user);
+        if (task == null) throw ApiException.notFound();
+        long project = task.get("project_id", Long.class);
+        var type = TargetType.valueOf(task.get("target_type", String.class));
+        long targetId = task.get("target_id", Long.class);
+        scope.lockProject(user, project);
+        if (!Objects.equals(target(user, type, targetId).get("project_id", Long.class), project)) throw ApiException.notFound();
+        boolean visible = type == TargetType.SHOT
+            ? db.fetchExists(db.selectOne().from("shot_image").where("task_id=? and shot_id=? and status='READY' and deleted_at is null", taskId, targetId))
+            : db.fetchExists(db.selectOne().from("asset_version").where("task_id=? and visible_in_library", taskId));
+        if (!"SUCCEEDED".equals(task.get("status", String.class)) || !visible)
+            throw ApiException.conflict("此任务没有关联可评价的就绪图片。已选中的分镜图可以直接作为配方来源");
+        lockUser(user);
+        var prior = db.fetchOne("""
+            select * from image_creation where user_id=? and project_id=? and target_type=? and target_id=? and result_task_id=?
+            order by created_at desc,id limit 1
+            """, user, project, type.name(), targetId, taskId);
+        if (prior != null)
+            return decision == null ? creation(prior) : decide(user, prior.get("id", UUID.class), decision);
+        if (decision == null) throw ApiException.badRequest("请先明确确认满意的生成结果");
+        UUID key = UUID.nameUUIDFromBytes(("image-feedback:" + taskId).getBytes(StandardCharsets.UTF_8));
+        String signature = signatures.of(List.of(type.name(), targetId, taskId)).signature();
+        var stored = db.fetchOne("""
+            insert into image_creation(id,user_id,project_id,target_type,target_id,request_key,request_signature,result_task_id,instruction,decision,decided_at)
+            values (?,?,?,?,?,?,?,?, '',?,clock_timestamp()) returning *
+            """, UUID.randomUUID(), user, project, type.name(), targetId, key, signature, taskId, decision.name());
+        return creation(stored);
     }
 
     @Transactional

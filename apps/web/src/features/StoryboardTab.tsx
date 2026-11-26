@@ -8,7 +8,7 @@ import { ImageGenerationLoading } from '@/components/GenerationLoading';
 import { Modal } from '@/components/Modal';
 import { PlaceholderImage } from '@/components/PlaceholderImage';
 import { PortraitThumbnail } from '@/components/PortraitThumbnail';
-import { ImageGenerationSource } from '@/components/ImageGenerationSource';
+import { ImageGenerationSource, ImageReferenceSummary } from '@/components/ImageGenerationSource';
 import { formatDuration } from '@/lib/id';
 import { missingReferenceMessage, resolveShotReferences, type ShotReference } from '@/lib/imageSource';
 import { useEpisodeShots, useProject, useStore } from '@/lib/store';
@@ -268,6 +268,7 @@ function ShotRow({
           {!workspaceReadOnly && <Button type="button" size="sm" variant="ghost"
             aria-haspopup="dialog" disabled={reviewBusy} onClick={() => onDelete(displayed)}>删除候选</Button>}
         </div>}
+        {displayed && <div className="mt-2"><ImageReferenceSummary image={displayed} /></div>}
       </td>
 
       <td className="px-4 py-4 align-top">

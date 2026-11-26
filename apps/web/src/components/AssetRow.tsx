@@ -92,7 +92,7 @@ export function AssetRow({
         ? 'row-span-4 grid grid-cols-[clamp(3.75rem,39%,10rem)_minmax(0,1fr)] grid-rows-subgrid items-start @min-[60rem]/asset-library:p-4'
         : 'flex flex-col @min-[48rem]/asset-library:p-5'
     }`}>
-      <figure className={`relative ${isCharacter ? 'row-span-4 aspect-[2/3] w-full min-w-0' : 'aspect-video'}`}>
+      <figure className={`relative ${isCharacter ? 'row-span-3 aspect-[2/3] w-full min-w-0' : 'aspect-video'}`}>
         {(selected || !generation) && (
           <PlaceholderImage seed={selected?.seed ?? asset.name} ratio={null} className="h-full"
             fit="contain" alt={selected ? `${asset.name}基准图` : undefined}
@@ -120,7 +120,7 @@ export function AssetRow({
         </div>
       )}
 
-      <div className="mt-auto flex flex-wrap gap-2 pt-1">
+      <div className={`mt-auto flex flex-wrap gap-2 ${isCharacter ? 'col-span-full border-t border-stroke/15 pt-2' : 'pt-1'}`}>
         <ImageGenerationButton projectId={asset.projectId} targetType={isCharacter ? 'CHARACTER' : 'SCENE'}
           targetId={asset.id} name={asset.name} hasImage={asset.versions.length > 0} generation={generation} initialLabel="生成一版"
           retryLabel={asset.generationState === 'unknown' ? '确认重试' : asset.generationState === 'failed' ? '重试' : undefined}

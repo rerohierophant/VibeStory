@@ -112,7 +112,7 @@ export function AssetLibraryPage({ kind }: { kind: AssetKind }) {
         ) : (
           <div className={`grid grid-cols-1 gap-3 @min-[48rem]/asset-library:gap-4 ${
             kind === 'character'
-              ? '@min-[29rem]/asset-library:grid-cols-2 @min-[44rem]/asset-library:grid-cols-3'
+              ? '@min-[32rem]/asset-library:grid-cols-2 @min-[50rem]/asset-library:grid-cols-3'
               : '@min-[24rem]/asset-library:grid-cols-2 @min-[36rem]/asset-library:grid-cols-3'
           }`}>
             {visible.map((a) => {

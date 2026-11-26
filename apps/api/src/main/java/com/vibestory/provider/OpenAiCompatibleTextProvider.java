@@ -22,7 +22,7 @@ public class OpenAiCompatibleTextProvider implements TextProvider {
         每项的 description/dialogue 为字符串，至少一个非空，单字段最多 4000 字符；sceneName 是具体场景名，最多 120 字符。
         shotSize 仅能为 远景/全景/中景/近景/特写；cameraMove 仅能为 固定/推/拉/摇/移/跟。
         按每镜 6 秒规划内容，durationMs 填整数 6000。characterNames 是本镜实际出现的具名人物数组，不用“她/他”创建人物。
-        可复用同一人物和场景名称，现有场景能匹配时优先沿用。约 800 字剧本应拆出至少 10 镜，适当拆分动作与对话。
+        可复用同一人物和场景名称，现有场景能匹配时优先沿用。提供 requestedShotCount 时严格输出指定数量，将剧情完整分配到这些镜头；未指定时，约 800 字剧本应拆出至少 10 镜。
         不包含 Markdown 代码块、分析说明或真实身份猜测。
         """;
     private final TextProperties properties;
@@ -45,8 +45,11 @@ public class OpenAiCompatibleTextProvider implements TextProvider {
             body.put("model", input.model()); body.put("stream", false); body.put("max_tokens", input.maxTokens());
             body.put("response_format", Map.of("type", "json_object"));
             if (input.disableThinking()) body.put("thinking", Map.of("type", "disabled"));
+            var contentInput = new java.util.LinkedHashMap<String, Object>();
+            contentInput.put("story", input.story()); contentInput.put("existingScenes", input.sceneOptions());
+            if (input.requestedShotCount() != null) contentInput.put("requestedShotCount", input.requestedShotCount());
             body.put("messages", List.of(Map.of("role", "system", "content", INSTRUCTION),
-                Map.of("role", "user", "content", json.writeValueAsString(Map.of("story", input.story(), "existingScenes", input.sceneOptions())))));
+                Map.of("role", "user", "content", json.writeValueAsString(contentInput))));
             var request = HttpRequest.newBuilder(URI.create(input.endpoint().replaceAll("/+$", "") + "/chat/completions"))
                 .timeout(properties.timeout()).header("Authorization", "Bearer " + properties.apiKey())
                 .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
@@ -88,6 +91,7 @@ public class OpenAiCompatibleTextProvider implements TextProvider {
                 .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
                 .without(com.fasterxml.jackson.databind.DeserializationFeature.ACCEPT_FLOAT_AS_INT).<Envelope>readValue(content.asText());
             validation.validate(result.shots());
+            validation.validateCount(result.shots(), input.requestedShotCount());
             return new Result(List.copyOf(result.shots()), raw, actualModel);
         } catch (HttpTimeoutException error) {
             throw new ProviderException("TEXT_TIMEOUT_UNKNOWN", "文本接口超时，外部结果未知，确认后才能重试", false, true);

@@ -20,6 +20,10 @@ public class CreativeController {
     public record CreativeRequest(@NotNull UUID requestKey, @Size(max = 500) String instruction, UUID scriptId) {
         String notes() { return instruction == null ? "" : instruction.strip(); }
     }
+    public record StoryboardRequest(@NotNull UUID requestKey, @Size(max = 2000) String instruction, UUID scriptId,
+                                    @jakarta.validation.constraints.Min(1) @jakarta.validation.constraints.Max(300) Integer shotCount) {
+        String notes() { return instruction == null ? "" : instruction.strip(); }
+    }
 
     @GetMapping("/api/projects/{projectId}/creative")
     CreativeWorkflows.CreativeProject project(@AuthenticationPrincipal Viewer viewer, @PathVariable long projectId) {
@@ -71,8 +75,8 @@ public class CreativeController {
 
     @PostMapping("/api/episodes/{episodeId}/creative/storyboard")
     CreativeWorkflows.CreativeTurn storyboard(@AuthenticationPrincipal Viewer viewer, @PathVariable long episodeId,
-                                              @Valid @RequestBody CreativeRequest input) {
-        return creative.storyboard(viewer.id(), episodeId, null, input.requestKey(), input.scriptId(), input.notes());
+                                              @Valid @RequestBody StoryboardRequest input) {
+        return creative.storyboard(viewer.id(), episodeId, null, input.requestKey(), input.scriptId(), input.notes(), input.shotCount());
     }
 
     @GetMapping("/api/episodes/{episodeId}/creative/storyboard/{id}")

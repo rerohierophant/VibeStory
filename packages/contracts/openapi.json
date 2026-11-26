@@ -96,6 +96,10 @@
             ],
             "type": "string"
           },
+          "storyboardId": {
+            "format": "uuid",
+            "type": "string"
+          },
           "taskId": {
             "type": "string"
           },
@@ -535,11 +539,18 @@
             "format": "uuid",
             "type": "string"
           },
+          "planShots": {
+            "type": "boolean"
+          },
           "scenes": {
             "items": {
               "$ref": "#/components/schemas/AssetDraft"
             },
             "type": "array"
+          },
+          "shotsPerEpisode": {
+            "format": "int32",
+            "type": "integer"
           }
         },
         "type": "object"
@@ -610,6 +621,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "originalShotCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "replacesMedia": {
+            "type": "boolean"
+          },
           "shots": {
             "items": {
               "$ref": "#/components/schemas/ShotDraft"
@@ -637,6 +655,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "planShots": {
+            "type": "boolean"
+          },
           "previousId": {
             "format": "uuid",
             "type": "string"
@@ -657,6 +678,10 @@
           "sessionId": {
             "format": "uuid",
             "type": "string"
+          },
+          "shotsPerEpisode": {
+            "format": "int32",
+            "type": "integer"
           },
           "state": {
             "enum": [
@@ -2229,6 +2254,33 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "StoryboardRequest": {
+        "properties": {
+          "instruction": {
+            "maxLength": 2000,
+            "minLength": 0,
+            "type": "string"
+          },
+          "requestKey": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "scriptId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "shotCount": {
+            "format": "int32",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requestKey"
+        ],
         "type": "object"
       },
       "StyleUpload": {
@@ -4265,7 +4317,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CreativeRequest"
+                "$ref": "#/components/schemas/StoryboardRequest"
               }
             }
           },

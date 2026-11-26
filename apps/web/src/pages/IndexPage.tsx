@@ -47,14 +47,12 @@ export function ProjectCard({
             rounded="rounded-none"
             className="transition duration-500 group-hover:scale-[1.02]"
           />
-          {/* 风格标签压在图上：卡片宽度有限，文字区留给项目名和风格描述 */}
           <span className="absolute left-2 top-2 flex items-center gap-1 rounded-full border border-white/10 bg-black/50 px-2 py-0.5 text-[11px] leading-5 text-white/85 backdrop-blur">
             {project.visualPreset?.label ?? visualLabel(project.visualType, customStyles)}
           </span>
         </span>
         <div className="space-y-2 p-4">
           <h3 className="truncate text-[15px] font-medium">{project.name}</h3>
-          <p className="truncate text-xs text-muted">{project.style || '未填写风格描述'}</p>
           <div className="flex items-center justify-between text-[11px] text-muted/80">
             <span>{shots} 个镜头</span>
             <span>更新于 {timeAgo(project.updatedAt)}</span>
@@ -286,7 +284,7 @@ export function IndexPage() {
             />
           </div>
         ) : (
-          <div className="mt-8 grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+          <div className="mt-8 grid auto-rows-fr grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {visible.map((p) => {
               const projectShots = shotsByProject.get(p.id) ?? [];
               return <ProjectCard
@@ -306,7 +304,7 @@ export function IndexPage() {
             <button
               type="button"
               onClick={() => setCreating(true)}
-              className="flex min-h-[300px] flex-col items-center justify-center gap-2 rounded-card border border-dashed border-stroke/40 text-muted transition hover:border-accent/60 hover:text-fg"
+              className="flex flex-col items-center justify-center gap-2 rounded-card border border-dashed border-stroke/40 text-muted transition hover:border-accent/60 hover:text-fg"
             >
               <span className="text-2xl leading-none">＋</span>
               <span className="text-sm">新建项目</span>

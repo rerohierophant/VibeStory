@@ -1512,6 +1512,8 @@ export interface components {
             replyText?: string;
             /** @enum {string} */
             skill?: "WORKSPACE" | "STORY" | "SHOT" | "ASSET" | "GENERATE" | "PROGRESS";
+            /** Format: uuid */
+            storyboardId?: string;
             taskId?: string;
             videoPreview?: boolean;
         };
@@ -1665,7 +1667,10 @@ export interface components {
             episodes?: components["schemas"]["EpisodePreview"][];
             /** Format: uuid */
             id?: string;
+            planShots?: boolean;
             scenes?: components["schemas"]["AssetDraft"][];
+            /** Format: int32 */
+            shotsPerEpisode?: number;
         };
         CreativeProject: {
             plan?: components["schemas"]["CreativeTurn"];
@@ -1691,6 +1696,9 @@ export interface components {
         CreativeStoryboard: {
             /** Format: uuid */
             id?: string;
+            /** Format: int32 */
+            originalShotCount?: number;
+            replacesMedia?: boolean;
             shots?: components["schemas"]["ShotDraft"][];
         };
         CreativeTurn: {
@@ -1699,6 +1707,7 @@ export interface components {
             error?: string;
             /** Format: uuid */
             id?: string;
+            planShots?: boolean;
             /** Format: uuid */
             previousId?: string;
             /** @enum {string} */
@@ -1707,6 +1716,8 @@ export interface components {
             scriptId?: string;
             /** Format: uuid */
             sessionId?: string;
+            /** Format: int32 */
+            shotsPerEpisode?: number;
             /** @enum {string} */
             state?: "QUEUED" | "RUNNING" | "READY" | "APPLIED" | "FAILED" | "UNKNOWN";
             summary?: string;
@@ -2255,6 +2266,15 @@ export interface components {
             shots?: number;
             /** Format: int32 */
             unconfirmed?: number;
+        };
+        StoryboardRequest: {
+            instruction?: string;
+            /** Format: uuid */
+            requestKey: string;
+            /** Format: uuid */
+            scriptId?: string;
+            /** Format: int32 */
+            shotCount?: number;
         };
         StyleUpload: {
             /** Format: binary */
@@ -3263,7 +3283,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CreativeRequest"];
+                "application/json": components["schemas"]["StoryboardRequest"];
             };
         };
         responses: {

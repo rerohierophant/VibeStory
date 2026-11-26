@@ -20,6 +20,10 @@ function AssetChecklist({ title, assets }: { title: string; assets: Schema['Asse
 
 export function ProjectPlanPreview({ draft }: { draft: Schema['CreativePlanPreview'] }) {
   return <div className="space-y-3">
+    {draft.planShots && <p className="text-xs leading-5 text-muted">
+      {draft.shotsPerEpisode ? `确认后自动为每集拆解 ${draft.shotsPerEpisode} 个文字分镜。` : '确认后自动为每集拆解文字分镜。'}
+      {' '}完成后可在各集分镜页编辑，图片和视频另行生成。
+    </p>}
     <h4 className="text-xs font-medium">分集 <span className="ml-1 text-muted">{draft.episodes?.length ?? 0}</span></h4>
     <ol className="max-h-80 space-y-2 overflow-auto scroll-thin">
       {draft.episodes?.map((episode, index) => (

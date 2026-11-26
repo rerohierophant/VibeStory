@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.vibestory.agent.CreativeWorker;
 import com.vibestory.auth.Viewer;
+import com.vibestory.breakdown.BreakdownService;
+import com.vibestory.provider.MockTextProvider;
+import com.vibestory.provider.ProviderException;
 import java.util.Map;
 import java.util.UUID;
 import org.jooq.DSLContext;
@@ -25,6 +28,10 @@ class CreativeWorkflowsIntegrationTest extends PostgresSupport {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired CreativeWorker worker;
+    @Autowired BreakdownService breakdowns;
+    @Autowired TaskStore store;
+    @Autowired TaskService tasks;
+    @Autowired MockTextProvider text;
     Viewer alice;
     Viewer bob;
     long project;
@@ -152,6 +159,66 @@ class CreativeWorkflowsIntegrationTest extends PostgresSupport {
         postJson(base + "/source", Map.of("requestKey", UUID.randomUUID(), "name", "新版.md", "text", manuscript + "新的结尾。"));
         mvc.perform(post(base + "/plan/" + id + "/accept").with(user(alice)).with(csrf())).andExpect(status().isConflict());
         assertThat(db.fetchCount(org.jooq.impl.DSL.table("episode"))).isZero();
+    }
+
+    @Test void confirmingThreeEpisodesQueuesExactlyFiveShotsEachAndRetryKeepsTheFrozenCount() throws Exception {
+        String manuscript = "第一集 雨夜\n沈夜走进雨夜街道，听到背后有人叫他的名字，却没有看见任何人。\n\n"
+            + "第二集 旧宅\n许星遥推开旧宅的门，屋里摆着一盏陌生的灯，窗边留下昨天的脚印。\n\n"
+            + "第三集 真相\n沈夜回到便利店，收银台上摆着旧纸条，两人终于认出了留下纸条的人。";
+        postJson(base + "/source", Map.of("requestKey", UUID.randomUUID(), "name", "三集.txt", "text", manuscript));
+        String plan = postJson(base + "/plan", Map.of("requestKey", UUID.randomUUID(), "instruction", "每集五个分镜"))
+            .path("id").asText();
+        worker.runOne();
+        var revisionKey = UUID.randomUUID();
+        var revisionRequest = Map.of("requestKey", revisionKey, "instruction", "把结尾改得更悬疑");
+        plan = postJson(base + "/plan", revisionRequest).path("id").asText();
+        assertThat(postJson(base + "/plan", revisionRequest).path("id").asText()).isEqualTo(plan);
+        worker.runOne();
+        var preview = getJson(base + "/plan/" + plan);
+        assertThat(preview.path("episodes")).hasSize(3);
+        assertThat(preview.path("planShots").asBoolean()).isTrue();
+        assertThat(preview.path("shotsPerEpisode").asInt()).isEqualTo(5);
+        assertThat(db.fetchCount(db.selectFrom("task"))).isZero();
+        var accepted = postJson(base + "/plan/" + plan + "/accept", null);
+        assertThat(postJson(base + "/plan/" + plan + "/accept", null)).isEqualTo(accepted);
+        assertThat(accepted.path("summary").asText()).contains("每集 5 个分镜");
+        assertThat(accepted.path("appliedIds")).hasSize(3);
+        assertThat(db.fetchCount(db.selectFrom("task"))).isEqualTo(3);
+        assertThat(db.fetch("select breakdown_state from episode where project_id=?", project).getValues(0, String.class))
+            .containsOnly("RUNNING");
+
+        var failed = store.claim("plan-follow-on").orElseThrow();
+        assertThat(breakdowns.input(failed.input()).requestedShotCount()).isEqualTo(5);
+        store.fail(failed, failed.version(), new ProviderException("TEXT_INVALID_OUTPUT", "分镜数量不符", true, false));
+        tasks.retry(alice.id(), failed.taskId(), false);
+        for (int i = 0; i < 3; i++) {
+            var lease = store.claim("resumed-plan-worker").orElseThrow();
+            var input = breakdowns.input(lease.input());
+            assertThat(input.requestedShotCount()).isEqualTo(5);
+            assertThat(input.storyRevision()).isEqualTo(1);
+            assertThat(store.succeedBreakdown(lease, lease.version(), text.generate(input))).isTrue();
+        }
+        assertThat(store.claim("plan-finished")).isEmpty();
+        for (var episode : accepted.path("appliedIds")) {
+            assertThat(getJson("/api/episodes/" + episode.asText() + "/shots")).hasSize(5);
+            assertThat(db.fetchOne("select draft_id from creative_episode_source where episode_id=?", episode.asLong())
+                .get(0, UUID.class)).isEqualTo(UUID.fromString(plan));
+        }
+        assertThat(postJson(base + "/plan/" + plan + "/accept", null).path("appliedIds")).isEqualTo(accepted.path("appliedIds"));
+        assertThat(db.fetchCount(db.selectFrom("task"))).isEqualTo(3);
+        assertThat(db.fetch("select type,status from task").getValues("type", String.class)).containsOnly("BREAKDOWN");
+        assertThat(db.fetch("select status from task").getValues(0, String.class)).containsOnly("SUCCEEDED");
+    }
+
+    @Test void revisedPlanCanOptOutOfPreviouslyRequestedShots() throws Exception {
+        postJson(base + "/source", Map.of("requestKey", UUID.randomUUID(), "name", "故事想法", "kind", "IDEA",
+            "text", "送水工在七楼空房外听见水声和敲击声，开门后屋内却空无一人。每集5个分镜。"));
+        String plan = postJson(base + "/plan", Map.of("requestKey", UUID.randomUUID(), "instruction", "先不要拆分镜，只要剧本"))
+            .path("id").asText();
+        worker.runOne();
+        assertThat(getJson(base + "/plan/" + plan).path("planShots").asBoolean()).isFalse();
+        postJson(base + "/plan/" + plan + "/accept", null);
+        assertThat(db.fetchCount(db.selectFrom("task"))).isZero();
     }
 
     @Test void ideaCreatesReviewableScriptAndAddsOnlyMissingAssetsOnConfirmation() throws Exception {

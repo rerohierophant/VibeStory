@@ -125,6 +125,31 @@ class SkillDirectoryIntegrationTest extends PostgresSupport {
         assertThat(db.fetchOne("select state from agent_run where id=?",turn).get(0,String.class)).isEqualTo("DONE");
     }
 
+    @Test void agreedSkillEditsDoNotRequireRepeatingTheSkillNameOrEditKeywords() throws Exception {
+        var original = skills.read(alice.id(), "script");
+        String updated = document("script", "SCRIPT", "先读取本集输入，保留线索与主要台词，按三场结构交付草稿。");
+        var turns = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> switch (turns.getAndIncrement()) {
+            case 0 -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "建议把编剧 Skill 改成三场结构；同意后我会更新你的个人版本。"), json.createObjectNode());
+            case 1 -> new AgentLoopModel.Reply(json.valueToTree(Map.of("role", "assistant", "content", "", "tool_calls", List.of(Map.of(
+                "id", "test_" + UUID.randomUUID(), "type", "function", "function", Map.of("name", "save_skill", "arguments",
+                    json.writeValueAsString(Map.of("id", "script", "expectedVersion", original.version(), "document", updated))))))), json.createObjectNode());
+            default -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "已按三场结构调整个人编剧规范。"), json.createObjectNode());
+        }).when(model).complete(anyString(), any());
+        String path = "/api/agent/conversations/" + conversation + "/messages";
+        for (String instruction : List.of("给编剧规范提个调整建议", "好，就照刚才的规范来，以后都这么写")) {
+            var response = mvc.perform(multipart(path).param("instruction", instruction)
+                .param("requestKey", UUID.randomUUID().toString()).param("projectId", Long.toString(project)).param("episodeId", Long.toString(episode))
+                .with(user(alice)).with(csrf())).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            var messages = json.readTree(response).path("messages");
+            assertThat(messages.get(messages.size() - 1).path("execution").path("state").asText()).isEqualTo("DONE");
+        }
+        assertThat(skills.read(alice.id(), "script").document()).isEqualTo(updated);
+        assertThat(skills.read(bob.id(), "script").version()).isEqualTo(original.version());
+    }
+
     private static Path temporaryRoot() {
         try {
             Path root=Files.createTempDirectory("vibestory-skill-test-");

@@ -66,6 +66,13 @@ public class MockTextProvider implements TextProvider {
                     DEFAULT_SHOT_DURATION_MS, List.of()));
             }
         }
+        Integer count = input.requestedShotCount();
+        if (count != null && (count < 1 || count > 300)) throw new IllegalArgumentException("分镜数量须为 1 至 300");
+        if (count != null && !drafts.isEmpty() && count != drafts.size()) {
+            var sized = new ArrayList<ShotDraft>(count);
+            for (int i = 0; i < count; i++) sized.add(drafts.get(i * drafts.size() / count));
+            return new Result(List.copyOf(sized), null, "mock-splitter-v1");
+        }
         return new Result(List.copyOf(drafts), null, "mock-splitter-v1");
     }
 

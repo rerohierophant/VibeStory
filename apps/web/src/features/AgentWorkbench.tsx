@@ -8,6 +8,7 @@ import { AgentMarkdown } from './AgentMarkdown';
 import { useCreativeAction } from './CreativePanels';
 import { creativeRecipesKey, useCreativeRecipes } from './CreativeRecipes';
 import { ProjectPlanPreview } from './ProjectPlanPreview';
+import { StoryboardDraftReply } from './StoryboardDraftReply';
 import { mentionAt, referenceGroups, referenceLabels, type ReferenceOption } from './agentReferences';
 import { agentShortcuts, compactCommand } from './agentShortcuts';
 import { api, ApiError, type Schema } from '@/lib/api';
@@ -688,6 +689,14 @@ function MessageReply({ message, userId, open, busy, staleProposal, matchingScop
     </section>;
   }
   if (!result) return null;
+  if (result.projectId && result.episodeId && result.storyboardId) {
+    return <div className="space-y-2">
+      {reply}
+      <AgentMarkdown text={displayResultText(result.message)} status />
+      <StoryboardDraftReply userId={userId} projectId={result.projectId} episodeId={result.episodeId}
+        draftId={result.storyboardId} open={open} busy={busy} matchingScope={matchingScope} onOpen={onOpen} />
+    </div>;
+  }
   if (result.projectId && result.projectPlanId) {
     return <div className="space-y-2">
       {reply}
@@ -778,7 +787,7 @@ function ProjectPlanReply({ userId, projectId, planId, message, open, busy, onOp
     : !plan.data ? '正在读取规划进度…'
     : !isCurrent ? '项目的创作计划已更新。'
     : current.state === 'READY' ? '分集草案已就绪，待审阅。'
-    : current.state === 'APPLIED' ? '分集草案已确认。'
+    : current.state === 'APPLIED' ? current.planShots ? current.summary : '分集草案已确认。'
     : current.state === 'FAILED' ? '分集规划失败。'
     : current.state === 'UNKNOWN' ? '分集规划结果未知。'
     : current.state === 'RUNNING' ? '正在规划分集剧本、角色和场景…'
@@ -795,7 +804,7 @@ function ProjectPlanReply({ userId, projectId, planId, message, open, busy, onOp
         {preview.data && <>
           <ProjectPlanPreview draft={preview.data} />
           <Button size="sm" disabled={busy || action.isPending}
-            onClick={() => action.mutate({ path: `${base}/plan/${planId}/accept` })}>确认分集与素材</Button>
+            onClick={() => action.mutate({ path: `${base}/plan/${planId}/accept` })}>{preview.data.planShots ? '确认并拆分镜' : '确认分集与素材'}</Button>
         </>}
         {(action.error ?? preview.error) && <p role="alert" className="text-xs text-error-soft">{(action.error ?? preview.error)?.message}</p>}
       </div>

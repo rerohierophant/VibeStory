@@ -117,7 +117,7 @@ const demoProject: Project = {
   id: 'p_demo',
   name: '长夜将明',
   visualType: 'film',
-  style: '冷色调、低饱和、35mm 胶片颗粒、夜景为主',
+  style: '',
   createdAt: now - 5 * hour,
   updatedAt: now - 40 * 60_000,
   episodes: demoEpisodes,

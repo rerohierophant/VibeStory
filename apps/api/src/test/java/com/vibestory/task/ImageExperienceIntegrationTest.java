@@ -2,6 +2,7 @@ package com.vibestory.task;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.vibestory.agent.AgentLoopModel;
 import com.vibestory.auth.Viewer;
 import com.vibestory.common.ApiException;
 import com.vibestory.experience.ImageCreationService;
@@ -26,7 +27,8 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
-import static org.mockito.Mockito.doReturn;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -44,6 +46,7 @@ class ImageExperienceIntegrationTest extends PostgresSupport {
     @Autowired MockImageProvider mock;
     @Autowired MockMvc mvc;
     @MockitoSpyBean ImageProviders providers;
+    @MockitoSpyBean AgentLoopModel model;
     Viewer owner, other;
     long project, episode, shot, second;
 
@@ -251,6 +254,123 @@ class ImageExperienceIntegrationTest extends PostgresSupport {
         assertThat(snapshot(next).prompt()).contains("面容自然一点，颜色柔和一点");
         var tools = db.fetch("select name from agent_tool_call where name in ('generate_image','evaluate_image','remember_image_preference') order by id").getValues(0, String.class);
         assertThat(tools).containsExactly("generate_image", "evaluate_image", "remember_image_preference");
+    }
+
+    @Test void conversationalFeedbackCanSaveLearningWithoutKeywordsButStillRequiresAnAcceptedResult() throws Exception {
+        var made = create(shot, null, "面容自然，颜色柔和");
+        finish();
+        var turns = new java.util.concurrent.atomic.AtomicInteger();
+        var preference = Map.of("id", made.id().toString(), "scope", "PROJECT", "rule", "面容自然，颜色柔和");
+        doAnswer(call -> switch (turns.getAndIncrement()) {
+            case 0 -> reply("remember_image_preference", preference);
+            case 1 -> reply("evaluate_image", Map.of("id", made.id().toString(), "decision", "ACCEPTED"));
+            case 2 -> reply("remember_image_preference", preference);
+            case 3 -> reply("save_image_recipe", Map.of("id", made.id().toString(), "name", "柔和夜色", "template", "面容自然，{{lighting}}照明，颜色柔和"));
+            default -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "已记录评价，并保留本片的画面偏好与可复用做法。"), json.createObjectNode());
+        }).when(model).complete(anyString(), any());
+        var execution = chat(UUID.randomUUID(), "这版很对，以后这部片都照这个感觉来，这套做法也留着复用")
+            .path("messages").get(0).path("execution");
+        assertThat(execution.path("state").asText()).isEqualTo("DONE");
+        var trace = execution.path("trace");
+        assertThat(trace).hasSize(4);
+        assertThat(trace.get(0).path("ok").asBoolean()).isFalse();
+        assertThat(trace.get(0).path("message").asText()).contains("确认满意");
+        for (int index = 1; index < 4; index++) assertThat(trace.get(index).path("ok").asBoolean()).isTrue();
+        assertThat(experience.creation(owner.id(), made.id()).decision()).isEqualTo("ACCEPTED");
+        assertThat(db.fetchOne("select scope from image_preference").get(0, String.class)).isEqualTo("PROJECT");
+        assertThat(db.fetchCount(db.selectFrom("image_recipe"))).isEqualTo(1);
+    }
+
+    @Test void demoPromptSavesSelectedOrdinaryCandidateAndCanReuseItsRecipe() throws Exception {
+        String selectedTask = images.submitShot(owner.id(), second, null).taskId();
+        finish();
+        images.submitShot(owner.id(), second, "another-candidate");
+        finish();
+        assertThat(experience.context(owner.id(), TargetType.SHOT, second).creations()).isEmpty();
+        UUID conversation = UUID.randomUUID();
+        mvc.perform(multipart("/api/agent/conversations/" + conversation + "/messages/stream").with(user(owner)).with(csrf())
+            .param("requestKey", UUID.randomUUID().toString()).param("instruction", "这个第二个分镜我还挺满意的，你把它保存成创作配方吧")
+            .param("projectId", Long.toString(project)).param("episodeId", Long.toString(episode))).andExpect(status().isOk())
+            .andExpect(content().string(org.hamcrest.Matchers.containsString("已保存创作配方")));
+        var transcript = mvc.perform(get("/api/agent/conversations/" + conversation).with(user(owner)))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        var saved = json.readTree(transcript).path("messages").get(0);
+        assertThat(saved.path("execution").path("state").asText()).isEqualTo("DONE");
+        assertThat(saved.path("result").path("message").asText()).contains("已保存创作配方");
+        assertThat(db.fetchCount(db.selectFrom("task"))).isEqualTo(2);
+        var recipe = experience.recipes(owner.id()).getFirst();
+        var version = recipe.versions().getFirst();
+        var feedback = experience.creation(owner.id(), version.originId());
+        assertThat(feedback.decision()).isEqualTo("ACCEPTED");
+        assertThat(feedback.taskId()).isEqualTo(selectedTask);
+        assertThat(version.slots()).containsExactly("lighting");
+
+        mvc.perform(multipart("/api/agent/conversations/" + conversation + "/messages").with(user(owner)).with(csrf())
+            .param("requestKey", UUID.randomUUID().toString()).param("instruction", "生成第1镜分镜图：lighting=冷白顶灯")
+            .param("projectId", Long.toString(project)).param("episodeId", Long.toString(episode))
+            .param("referenceKeys", "RECIPE:" + version.id())).andExpect(status().isOk())
+            .andExpect(jsonPath("$.messages[1].execution.state").value("DONE"));
+        long reuse = db.fetchOne("select id from task where type='IMAGE' and target_id=?", shot).get(0, Long.class);
+        assertThat(snapshot(reuse).prompt()).contains("沈夜走进雨巷", "以 冷白顶灯 表现空间的明暗层次").doesNotContain("纸条落在地上");
+        assertThat(snapshot(reuse).learning().recipe().versionId()).isEqualTo(version.id().toString());
+    }
+
+    @Test void selectedLegacyStoryboardImagesBecomeOneReusableRecipeWithoutNewGeneration() throws Exception {
+        long third = shot(project, episode, 3, "冷色夜景里的旧行李箱");
+        for (long target : List.of(shot, second, third, third)) {
+            images.submitShot(owner.id(), target, UUID.randomUUID().toString());
+            finish();
+        }
+        db.execute("update shot_image set task_id=null where episode_id=?", episode);
+        assertThat(experience.context(owner.id(), TargetType.SHOT, third).examples()).isEmpty();
+        var expected = db.fetch("select id::text from shot_image where episode_id=? and selected order by shot_id", episode).getValues(0, String.class);
+        assertThat(expected).hasSize(3);
+        String unselected = db.fetchOne("select id::text from shot_image where episode_id=? and not selected", episode).get(0, String.class);
+        assertThatThrownBy(() -> experience.saveStoryboardRecipe(owner.id(), project, episode, UUID.randomUUID(),
+            java.util.Set.of(expected.getFirst(), unselected), "过期选图", "冷光"))
+            .isInstanceOf(ApiException.class).hasMessageContaining("不再是本集的选中图");
+
+        var message = chat(UUID.randomUUID(), "我觉得这几张分镜图都挺好的啊，你帮我总结成创作配方吧").path("messages").get(0);
+        assertThat(message.path("execution").path("state").asText()).isEqualTo("DONE");
+        assertThat(message.path("result").path("message").asText()).contains("已保存创作配方");
+        assertThat(message.path("result").path("details").get(0).asText()).contains("第 1、2、3 镜");
+        assertThat(db.fetchCount(db.selectFrom("task"))).isEqualTo(4);
+        assertThat(experience.recipes(owner.id())).hasSize(1);
+        var recipe = experience.recipes(owner.id()).getFirst();
+        var sources = json.readTree(db.fetchOne("select storyboard_sources from image_recipe_version where recipe_id=?", recipe.id()).get(0, String.class));
+        assertThat(sources.valueStream().map(value -> value.path("imageId").asText()).toList()).containsExactlyElementsOf(expected);
+        assertThat(experience.useRecipe(owner.id(), TargetType.SHOT, recipe.versions().getFirst().id(), Map.of("lighting", "冷色路灯")).rendered())
+            .contains("冷色路灯");
+        experience.saveRecipe(owner.id(), new SaveRecipe(UUID.randomUUID(), recipe.id(), 1, TargetType.SHOT, recipe.name(), "延续冷光风格", null));
+        assertThat(db.fetchCount(db.selectFrom("image_recipe_version").where("recipe_id=? and jsonb_array_length(storyboard_sources)=3", recipe.id())))
+            .isEqualTo(2);
+    }
+
+    @Test void ordinaryCandidateCannotBeSavedWithoutSatisfactionOrAcrossEpisodes() throws Exception {
+        String task = images.submitShot(owner.id(), second, null).taskId();
+        finish();
+        doAnswer(call -> reply("save_image_recipe", Map.of("taskId", task, "name", "楼道光影", "template", "均匀冷光")))
+            .when(model).complete(anyString(), any());
+        var beforeAcceptance = chat(UUID.randomUUID(), "保存第2镜为配方《楼道光影》").path("messages").get(0);
+        assertThat(beforeAcceptance.path("execution").path("trace").get(0).path("message").asText()).contains("确认满意");
+
+        long foreignEpisode = db.fetchOne("insert into episode(user_id,project_id,episode_index,title) values (?,?,2,'后续') returning id",
+            owner.id(), project).get(0, Long.class);
+        long foreignShot = shot(project, foreignEpisode, 2, "另一集的画面");
+        String foreignTask = images.submitShot(owner.id(), foreignShot, null).taskId();
+        finish();
+        doAnswer(call -> reply("save_image_recipe", Map.of("taskId", foreignTask, "accept", true, "name", "楼道光影", "template", "均匀冷光")))
+            .when(model).complete(anyString(), any());
+        var rejected = chat(UUID.randomUUID(), "满意第2镜，把它保存成创作配方").path("messages").get(0);
+        assertThat(rejected.path("execution").path("trace").get(0).path("message").asText()).contains("资源不存在");
+        assertThat(experience.recipes(owner.id())).isEmpty();
+        assertThat(db.fetchCount(db.selectFrom("image_creation"))).isZero();
+    }
+
+    private AgentLoopModel.Reply reply(String name, Map<String, ?> args) throws Exception {
+        return new AgentLoopModel.Reply(json.valueToTree(Map.of("role", "assistant", "content", "", "tool_calls", List.of(Map.of(
+            "id", "test_" + UUID.randomUUID(), "type", "function", "function", Map.of("name", name, "arguments", json.writeValueAsString(args)))))), json.createObjectNode());
     }
 
     private Creation accepted() throws Exception {

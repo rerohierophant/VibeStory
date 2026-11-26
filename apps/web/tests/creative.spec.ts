@@ -66,6 +66,87 @@ test('the sidebar starts an existing empty project and confirms the reviewed dra
   await expect(page.getByLabel('剧本正文')).toHaveValue(/来自明天的怀表/);
 });
 
+test('confirming a three episode plan automatically creates five shots per episode', async ({ page, context, baseURL }) => {
+  await context.route('**/*', route => route.request().url().startsWith(baseURL + '/') ? route.continue() : route.abort());
+  await page.goto('/login');
+  await page.getByLabel('邮箱', { exact: true }).fill(process.env.WEB_TEST_EMAIL!);
+  await page.getByLabel('密码', { exact: true }).fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole('button', { name: '进入工作台' }).click();
+  await expect(page).toHaveURL(/\/$/);
+  const csrf = await (await page.request.get('/api/auth/csrf')).json();
+  const headers = { [csrf.headerName]: csrf.token };
+  const projectResponse = await page.request.post('/api/projects', { headers, data: { name: '三集自动拆镜', visualType: 'realistic' } });
+  expect(projectResponse.ok()).toBe(true);
+  const projectId = (await projectResponse.json()).id;
+  const base = `/api/projects/${projectId}/creative`;
+  const manuscript = '第一集 雨夜\n送水工在空房外听见水声，打开房门后却发现屋里没有任何人。\n\n'
+    + '第二集 录音\n录音机里传来送水工自己的声音，邻居们却表示从未见过这台机器。\n\n'
+    + '第三集 真相\n他沿着水声找到楼顶，打开水箱旁的柜子，看见失踪多年的旧照片。';
+  const source = await page.request.post(`${base}/source`, { headers, data: { requestKey: randomUUID(), name: '悬疑三集.txt', text: manuscript } });
+  expect(source.ok()).toBe(true);
+  const response = await page.request.post(`${base}/plan`, { headers, data: { requestKey: randomUUID(), instruction: '每集5个分镜' } });
+  expect(response.ok()).toBe(true);
+  const planId = (await response.json()).id;
+  await expect.poll(async () => (await (await page.request.get(base)).json()).plan.state).toBe('READY');
+  await page.goto(`/projects/${projectId}`);
+  const preparation = page.getByRole('region', { name: '创作准备' });
+  await expect(preparation.getByText(/确认后自动为每集拆解 5 个文字分镜/)).toBeVisible();
+  const accepting = page.waitForResponse(response => response.url().endsWith(`/plan/${planId}/accept`) && response.request().method() === 'POST');
+  await preparation.getByRole('button', { name: '确认并拆分镜' }).click();
+  const acceptedResponse = await accepting;
+  expect(acceptedResponse.ok()).toBe(true);
+  const accepted = await acceptedResponse.json();
+  expect(accepted.appliedIds).toHaveLength(3);
+  await page.reload();
+  await expect.poll(async () => Promise.all(accepted.appliedIds.map(async (id: string) =>
+    (await (await page.request.get(`/api/episodes/${id}/shots`)).json()).length))).toEqual([5, 5, 5]);
+  const replay = await page.request.post(`${base}/plan/${planId}/accept`, { headers });
+  expect((await replay.json()).appliedIds).toEqual(accepted.appliedIds);
+  expect((await (await page.request.get(`/api/projects/${projectId}/episodes`)).json())).toHaveLength(3);
+});
+
+test('feedback on too many shots produces a reviewable replacement without changing the story', async ({ page, context, baseURL }) => {
+  await context.route('**/*', route => route.request().url().startsWith(baseURL + '/') ? route.continue() : route.abort());
+  await page.goto('/login');
+  await page.getByLabel('邮箱', { exact: true }).fill(process.env.WEB_TEST_EMAIL!);
+  await page.getByLabel('密码', { exact: true }).fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole('button', { name: '进入工作台' }).click();
+  await expect(page).toHaveURL(/\/$/);
+  const csrf = await (await page.request.get('/api/auth/csrf')).json();
+  const headers = { [csrf.headerName]: csrf.token };
+  const project = await page.request.post('/api/projects', { headers, data: { name: '精简已有分镜', visualType: 'realistic' } });
+  expect(project.ok()).toBe(true);
+  const projectId = (await project.json()).id;
+  const episode = await page.request.post(`/api/projects/${projectId}/episodes`, { headers, data: { title: '七楼的水声' } });
+  expect(episode.ok()).toBe(true);
+  const episodeId = (await episode.json()).id;
+  const story = '深夜暴雨，林越在七楼空房外听见水声。警察破门发现屋内无人，只有录音机播放敲击声。林越下楼后收到陌生音频，里面复述了他下午独处时说的话。';
+  expect((await page.request.put(`/api/episodes/${episodeId}/story`, { headers, data: { story } })).ok()).toBe(true);
+  const base = `/api/episodes/${episodeId}/creative`;
+  const initial = await page.request.post(`${base}/storyboard`, { headers, data: { requestKey: randomUUID(), shotCount: 17 } });
+  expect(initial.ok()).toBe(true);
+  const originalId = (await initial.json()).id;
+  await expect.poll(async () => (await (await page.request.get(base)).json()).storyboard?.state).toBe('READY');
+  expect((await page.request.post(`${base}/storyboard/${originalId}/apply`, { headers })).ok()).toBe(true);
+  await page.goto(`/projects/${projectId}/episodes/${episodeId}/storyboard`);
+  await expect(page.locator('tbody tr')).toHaveCount(17);
+  const panel = page.getByRole('complementary', { name: 'Agent 对话' });
+  await panel.getByLabel('Agent 指令').fill('17个镜头有点太多了，压到5个镜头');
+  await panel.getByRole('button', { name: '发送', exact: true }).click();
+  const draft = panel.getByRole('region', { name: '分镜调整草案' });
+  await expect(draft.getByText('分镜草案已就绪，待审阅。', { exact: true })).toBeVisible();
+  await page.reload();
+  await draft.getByText('审阅分镜草案', { exact: true }).click();
+  await expect(draft.getByText('17 镜 → 5 镜', { exact: true })).toBeVisible();
+  await expect(draft.locator('li')).toHaveCount(5);
+  await expect(page.locator('tbody tr')).toHaveCount(17);
+  await draft.getByRole('button', { name: '确认替换为 5 镜' }).click();
+  await expect(draft.getByText('分镜已应用。', { exact: true })).toBeVisible();
+  await expect(page.locator('tbody tr')).toHaveCount(5);
+  expect((await (await page.request.get(`/api/episodes/${episodeId}`)).json()).story).toBe(story);
+  expect((await (await page.request.get(base)).json()).script).toBeFalsy();
+});
+
 test('import long manuscript and hand off between persistent creative agents and media tools', async ({ page, context, baseURL }, testInfo) => {
   await context.route('**/*', route => route.request().url().startsWith(baseURL + '/') ? route.continue() : route.abort());
   await page.goto('/login');

@@ -31,20 +31,24 @@ import org.springframework.transaction.annotation.Transactional;
 public class WorkbenchAgent {
     public record AgentResult(Skill skill, String message, List<String> details, String projectId, String episodeId,
                               String taskId, String batchId, ShotEditProposals.Proposal proposal, UUID projectPlanId,
-                              String replyText, Boolean videoPreview) {
+                              String replyText, Boolean videoPreview, UUID storyboardId) {
         AgentResult(Skill skill, String message, List<String> details, String projectId, String episodeId,
                     String taskId, String batchId, ShotEditProposals.Proposal proposal, UUID projectPlanId) {
-            this(skill, message, details, projectId, episodeId, taskId, batchId, proposal, projectPlanId, null, null);
+            this(skill, message, details, projectId, episodeId, taskId, batchId, proposal, projectPlanId, null, null, null);
         }
         AgentResult(Skill skill, String message, List<String> details, String projectId, String episodeId,
                     String taskId, String batchId, ShotEditProposals.Proposal proposal) {
             this(skill, message, details, projectId, episodeId, taskId, batchId, proposal, null);
         }
         AgentResult withReplyText(String text) {
-            return new AgentResult(skill, message, details, projectId, episodeId, taskId, batchId, proposal, projectPlanId, text, videoPreview);
+            return new AgentResult(skill, message, details, projectId, episodeId, taskId, batchId, proposal, projectPlanId, text, videoPreview, storyboardId);
         }
         AgentResult withVideoPreview(String project, String episode) {
-            return new AgentResult(skill, message, details, project, episode, taskId, batchId, proposal, projectPlanId, replyText, true);
+            return new AgentResult(skill, message, details, project, episode, taskId, batchId, proposal, projectPlanId, replyText, true, storyboardId);
+        }
+        static AgentResult storyboard(long project, long episode, UUID id, String message) {
+            return new AgentResult(Skill.SHOT, message, List.of(), Long.toString(project), Long.toString(episode),
+                null, null, null, null, null, null, id);
         }
         static AgentResult projectPlan(long project, UUID plan, String message) {
             return new AgentResult(Skill.STORY, message, List.of(), Long.toString(project), null, null, null, null, plan);
@@ -265,7 +269,11 @@ public class WorkbenchAgent {
     }
 
     AgentResult startProjectIdea(long user, long project, UUID key, String idea) {
-        var plan = creative.startIdea(user, project, key, idea.strip());
+        return startProjectIdea(user, project, key, idea, null, null);
+    }
+
+    AgentResult startProjectIdea(long user, long project, UUID key, String idea, Boolean planShots, Integer shotsPerEpisode) {
+        var plan = creative.startIdea(user, project, key, idea.strip(), planShots, shotsPerEpisode);
         return AgentResult.projectPlan(project, plan.id(), "已将故事想法保存到当前项目，并开始规划分集。");
     }
 
@@ -282,9 +290,10 @@ public class WorkbenchAgent {
 
     private AgentResult acceptProjectPlan(long user, long project, UUID plan) {
         var accepted = creative.acceptPlan(user, project, plan);
+        String message = accepted.planShots() ? accepted.summary() : "已确认并创建分集";
         if (accepted.appliedIds().size() != 1)
-            return AgentResult.projectPlan(project, plan, "已确认并创建分集");
-        return AgentResult.destination(Long.toString(project), accepted.appliedIds().getFirst(), "已确认并创建分集");
+            return AgentResult.projectPlan(project, plan, message);
+        return AgentResult.destination(Long.toString(project), accepted.appliedIds().getFirst(), message);
     }
 
     private AgentResult previewVideos(long user, Long project, Long episode) {
@@ -299,6 +308,10 @@ public class WorkbenchAgent {
     }
 
     private AgentResult creativeReceipt(Skill skill, String message, CreativeWorkflows.CreativeTurn turn) {
+        if (turn.role() == CreativeSkill.Role.STORYBOARD) {
+            var session = db.fetchOne("select project_id,episode_id from creative_session where id=?", turn.sessionId());
+            return AgentResult.storyboard(session.get("project_id", Long.class), session.get("episode_id", Long.class), turn.id(), message);
+        }
         return AgentResult.note(skill, message, List.of("产物引用 " + turn.id(), "子会话 " + turn.sessionId()));
     }
 

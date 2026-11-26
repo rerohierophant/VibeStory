@@ -165,7 +165,9 @@ export function ProjectSetup({ projectId, hasEpisodes }: { projectId: string; ha
         )}
         {canReview && preview.isPending && <p role="status" className="mt-3 text-xs text-muted">正在读取草案…</p>}
         {canReview && draft && <div className="mt-4"><ProjectPlanPreview draft={draft} /></div>}
-        {applied && <Badge tone="success">创作计划已确认</Badge>}
+        {applied && <><Badge tone="success">创作计划已确认</Badge>
+          {current?.planShots && <p role="status" className="mt-2 text-xs text-muted">{current.summary}</p>}
+        </>}
       </Step>
       {canReview && draft && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-stroke/20 py-4">
@@ -173,7 +175,7 @@ export function ProjectSetup({ projectId, hasEpisodes }: { projectId: string; ha
             ? '确认后追加分集和素材条目，已有分集和同名素材会保留。'
             : '确认后建立分集与素材条目，参考图可在角色库和场景库生成。'}</p>
           <Button disabled={busy || changingSource} onClick={() => action.mutate({ path: `${base}/plan/${current.id}/accept` })}>
-            确认分集与素材
+            {draft.planShots ? '确认并拆分镜' : '确认分集与素材'}
           </Button>
         </div>
       )}

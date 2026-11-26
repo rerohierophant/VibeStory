@@ -12,6 +12,8 @@ const toolLabels: Record<string, string> = {
   read_previous: '读取上一版', submit_draft: '校验并保存草案',
   read_tool_result: '读取已保存结果', read_history: '回查完整记录',
   get_image_context: '读取图片与创作经验', generate_image: '按要求生成图片', evaluate_image: '记录结果评价',
+  generate_asset_references: '批量提交人物与场景参考图',
+  read_selected_storyboard_images: '读取本集选中分镜图',
   remember_image_preference: '保存创作偏好', save_image_recipe: '沉淀创作配方',
 };
 

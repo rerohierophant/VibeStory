@@ -8,6 +8,7 @@ import com.vibestory.agent.CreativeSkill.EpisodeDraft;
 import com.vibestory.agent.CreativeSkill.Role;
 import com.vibestory.agent.CreativeSkill.ScriptDraft;
 import com.vibestory.asset.AssetService;
+import com.vibestory.breakdown.BreakdownService;
 import com.vibestory.common.ApiException;
 import com.vibestory.common.ScopeGuard;
 import com.vibestory.common.TextInput;
@@ -31,15 +32,17 @@ public class CreativeWorkflows {
     public enum SourceKind { MANUSCRIPT, IDEA }
     public record CreativeSource(String id, String name, int characters, SourceKind kind, String ideaText) {}
     public record CreativeTurn(UUID id, UUID sessionId, Role role, CreativeState state, String summary, String error,
-                               UUID scriptId, UUID previousId, boolean current, List<String> appliedIds) {}
+                               UUID scriptId, UUID previousId, boolean current, List<String> appliedIds,
+                               boolean planShots, Integer shotsPerEpisode) {}
     public record CreativeProject(CreativeSource source, CreativeTurn plan, String planPreviewText) {}
     public record CreativeEpisode(UUID mainSessionId, UUID scriptSessionId, UUID storyboardSessionId,
                                   CreativeTurn script, CreativeTurn storyboard) {}
     public record EpisodePreview(String title, String summary, Integer start, Integer end, String opening, String closing,
                                  String story) {}
-    public record CreativePlanPreview(UUID id, List<EpisodePreview> episodes, List<AssetDraft> characters, List<AssetDraft> scenes) {}
+    public record CreativePlanPreview(UUID id, List<EpisodePreview> episodes, List<AssetDraft> characters, List<AssetDraft> scenes,
+                                      boolean planShots, Integer shotsPerEpisode) {}
     record PlanDraft(List<EpisodeDraft> episodes, List<AssetDraft> characters, List<AssetDraft> scenes) {}
-    public record CreativeStoryboard(UUID id, List<TextProvider.ShotDraft> shots) {}
+    public record CreativeStoryboard(UUID id, List<TextProvider.ShotDraft> shots, int originalShotCount, boolean replacesMedia) {}
     record EpisodeContinuation(String episodeId, String title, CreativeTurn turn, String progress, boolean finished) {}
 
     private static final int EPISODE_LIMIT = 32_000;
@@ -51,9 +54,10 @@ public class CreativeWorkflows {
     private final EpisodeService episodes;
     private final ShotService shots;
     private final AssetService assets;
+    private final BreakdownService breakdowns;
 
     CreativeWorkflows(DSLContext db, ScopeGuard scope, ObjectMapper json, CreativeModel model, AdmissionProperties admission,
-                      EpisodeService episodes, ShotService shots, AssetService assets) {
+                      EpisodeService episodes, ShotService shots, AssetService assets, BreakdownService breakdowns) {
         this.db = db;
         this.scope = scope;
         this.json = json;
@@ -62,6 +66,7 @@ public class CreativeWorkflows {
         this.episodes = episodes;
         this.shots = shots;
         this.assets = assets;
+        this.breakdowns = breakdowns;
     }
 
     @Transactional
@@ -109,26 +114,49 @@ public class CreativeWorkflows {
 
     @Transactional
     public CreativeTurn startIdea(long user, long project, UUID key, String idea) {
+        return startIdea(user, project, key, idea, null, null);
+    }
+
+    @Transactional
+    public CreativeTurn startIdea(long user, long project, UUID key, String idea, Boolean planShots, Integer shotsPerEpisode) {
         lockProject(user, project);
         var existing = latestSource(project);
         boolean replay = existing != null && key.equals(existing.get("request_key", UUID.class));
         if (!replay && (existing != null || db.fetchExists(db.selectOne().from("episode").where("project_id=?", project))))
             throw ApiException.conflict("项目已有故事来源或分集，请先查看项目进度");
         upload(user, project, key, "故事想法", idea.length() < 10 ? "短剧创作想法：" + idea : idea, SourceKind.IDEA);
-        return plan(user, project, key, "");
+        return plan(user, project, key, "", planShots, shotsPerEpisode);
     }
 
     @Transactional
     public CreativeTurn plan(long user, long project, UUID key, String instruction) {
+        return plan(user, project, key, instruction, null, null);
+    }
+
+    @Transactional
+    public CreativeTurn plan(long user, long project, UUID key, String instruction, Boolean planShots, Integer shotsPerEpisode) {
         lockProject(user, project);
         var session = ensureSession(project, null, Role.PLAN, null);
         var old = replay(session, key, instruction, null);
-        if (old != null) return turn(old, Role.PLAN, sameSource(project, old));
-        var source = latestSource(project);
+        var source = old == null ? latestSource(project)
+            : db.fetchOne("select * from creative_source where project_id=? and id=?", project, old.get("source_id"));
         if (source == null) throw ApiException.conflict("请先在项目概览导入剧本或输入故事想法");
+        var previous = old == null ? latest(session) : old;
+        var previousRequest = previous != null && sameLong(previous, "source_id", source, "id")
+            ? new PlanBreakdownRequest(Boolean.TRUE.equals(previous.get("plan_shots", Boolean.class)),
+                previous.get("requested_shot_count", Integer.class)) : null;
+        var followOn = PlanBreakdownRequest.resolve(source.get("body", String.class), instruction, planShots, shotsPerEpisode, previousRequest);
+        if (old != null) {
+            if (followOn.enabled() != Boolean.TRUE.equals(old.get("plan_shots", Boolean.class))
+                || !Objects.equals(followOn.shotsPerEpisode(), old.get("requested_shot_count", Integer.class)))
+                throw ApiException.conflict("同一请求标识不能修改分镜规划要求");
+            return turn(old, Role.PLAN, sameSource(project, old));
+        }
         if (db.fetchExists(db.selectOne().from("creative_turn").where("session_id=? and source_id=? and state='APPLIED'", session, source.get("id"))))
             throw ApiException.conflict("该来源已创建分集");
-        return turn(enqueue(session, key, instruction, source.get("id", Long.class), null, null, null, null, null), Role.PLAN, true);
+        var created = enqueue(session, key, instruction, source.get("id", Long.class), null, null, null, null, null);
+        return turn(db.fetchOne("update creative_turn set plan_shots=?, requested_shot_count=? where id=? returning *",
+            followOn.enabled(), followOn.shotsPerEpisode(), created.get("id")), Role.PLAN, true);
     }
 
     @Transactional(readOnly = true)
@@ -145,7 +173,8 @@ public class CreativeWorkflows {
             int size = part.codePointCount(0, part.length());
             return new EpisodePreview(draft.title(), draft.summary(), draft.start(), draft.end(), CreativeSkill.clip(part, 100),
                 part.substring(part.offsetByCodePoints(0, Math.max(0, size - 100))), null);
-        }).toList(), plan.characters(), plan.scenes());
+        }).toList(), plan.characters(), plan.scenes(), Boolean.TRUE.equals(row.get("plan_shots", Boolean.class)),
+            row.get("requested_shot_count", Integer.class));
     }
 
     @Transactional
@@ -171,6 +200,12 @@ public class CreativeWorkflows {
         }
         assets.addPlanned(user, project, true, plan.characters());
         assets.addPlanned(user, project, false, plan.scenes());
+        if (Boolean.TRUE.equals(row.get("plan_shots", Boolean.class))) {
+            Integer count = row.get("requested_shot_count", Integer.class);
+            for (long episode : ids) breakdowns.submit(user, episode, false, count);
+            db.execute("update creative_turn set summary=? where id=?", "已创建 " + ids.size() + " 集，并提交"
+                + (count == null ? "各集分镜拆解" : "每集 " + count + " 个分镜的拆解") + "，可在各集查看进度", id);
+        }
         return turn(applied(id, ids), Role.PLAN, true);
     }
 
@@ -261,22 +296,40 @@ public class CreativeWorkflows {
     }
 
     @Transactional
-    CreativeTurn storyboard(long user, long episode, Long requestedProject, UUID key, UUID scriptId, String instruction, Integer shotCount) {
+    public CreativeTurn storyboard(long user, long episode, Long requestedProject, UUID key, UUID scriptId, String instruction, Integer shotCount) {
+        if (shotCount != null && (shotCount < 1 || shotCount > 300)) throw ApiException.badRequest("分镜数量须为 1 至 300");
         var row = lockEpisode(user, episode, requestedProject);
         long project = row.get("project_id", Long.class);
         UUID session = childSession(user, project, episode, Role.STORYBOARD);
         var old = replay(session, key, instruction, scriptId);
-        if (old != null) return turn(old, Role.STORYBOARD, boardCurrent(row, old, currentScript(row)));
-        var script = currentScript(row);
-        if (script == null || scriptId != null && !scriptId.equals(script.get("id", UUID.class)))
-            throw ApiException.conflict("请先整理并审阅当前版本的剧本");
-        scriptId = script.get("id", UUID.class);
+        if (old != null) {
+            if (shotCount != null && !shotCount.equals(old.get("requested_shot_count", Integer.class)))
+                throw ApiException.conflict("同一请求标识不能修改分镜数量");
+            return turn(old, Role.STORYBOARD, boardCurrent(row, old, currentScript(row)));
+        }
+        var existingShots = savedShots(episode);
+        var script = scriptId == null && !existingShots.isEmpty() ? null : currentScript(row);
+        if (scriptId != null && (script == null || !scriptId.equals(script.get("id", UUID.class))))
+            throw ApiException.conflict("指定的剧本草案已变化，请读取当前版本");
+        scriptId = script == null ? null : script.get("id", UUID.class);
+        String body = script == null ? row.get("story_content", String.class)
+            : decode(db.fetchOne("select result from creative_turn where id=?", scriptId).get(0, String.class), ScriptDraft.class).script();
+        if (body.isBlank()) throw ApiException.conflict("请先写入本集正文，再规划分镜");
+        if (shotCount == null) shotCount = preferredShotCount(episode);
         var previous = latestReady(session);
-        UUID previousId = previous != null && scriptId.equals(previous.get("script_id", UUID.class)) ? previous.get("id", UUID.class) : null;
+        UUID previousId = previous != null && Objects.equals(scriptId, previous.get("script_id", UUID.class))
+            && sameLong(previous, "story_revision", row, "story_revision") ? previous.get("id", UUID.class) : null;
         var draft = enqueue(session, key, instruction, null, scriptId, previousId,
             row.get("story_revision", Long.class), row.get("shot_revision", Long.class), null);
-        if (shotCount != null) db.execute("update creative_turn set requested_shot_count=? where id=?", shotCount, draft.get("id"));
-        return turn(draft, Role.STORYBOARD, true);
+        var input = new java.util.LinkedHashMap<String, Object>();
+        input.put("script", body); input.put("scriptId", scriptId); input.put("episodeId", episode);
+        input.put("storyRevision", row.get("story_revision", Long.class)); input.put("shotRevision", row.get("shot_revision", Long.class));
+        input.put("requestedShotCount", Objects.requireNonNullElse(shotCount, 0)); input.put("currentShots", existingShots);
+        input.put("characters", db.fetch("select name from character_asset where project_id=? order by id limit 30", project).getValues("name", String.class));
+        input.put("scenes", db.fetch("select name from scene_asset where project_id=? order by id limit 30", project).getValues("name", String.class));
+        input.put("mediaState", storyboardMediaState(episode));
+        return turn(db.fetchOne("update creative_turn set requested_shot_count=?,storyboard_input=?::jsonb where id=? returning *",
+            shotCount, encode(input), draft.get("id")), Role.STORYBOARD, true);
     }
 
     @Transactional
@@ -354,7 +407,10 @@ public class CreativeWorkflows {
         var row = episodeRow(user, episode, null);
         var board = requireTurn(row.get("project_id", Long.class), episode, Role.STORYBOARD, id);
         requireResult(board);
-        return new CreativeStoryboard(id, storyboardShots(board));
+        var input = storyboardInput(board);
+        var media = input.path("mediaState");
+        return new CreativeStoryboard(id, storyboardShots(board), input.path("currentShots").size(),
+            media.path("images").size() > 0 || media.path("videos").size() > 0 || media.path("activeTasks").size() > 0);
     }
 
     @Transactional
@@ -366,11 +422,18 @@ public class CreativeWorkflows {
         requireResult(board);
         if (!boardCurrent(row, board, currentScript(row)) || !latestId(board))
             throw ApiException.conflict("正文、镜头或脚本版本已变化，请重新规划分镜");
-        if (row.get("breakdown_task_id") != null || db.fetchExists(db.selectOne().from("shot").where("episode_id=?", episode)))
-            throw ApiException.conflict("本集已有拆镜任务或镜头，请使用故事页的覆盖重拆入口");
+        if (db.fetchExists(db.selectOne().from("task").where("episode_id=? and type='BREAKDOWN' and status in ('QUEUED','RUNNING','UNKNOWN')", episode)))
+            throw ApiException.conflict("本集还有未结束的拆镜任务，请处理后再应用草案");
+        var input = storyboardInput(board);
+        if (input.isObject()) {
+            if (!input.path("mediaState").equals(json.valueToTree(storyboardMediaState(episode))))
+                throw ApiException.conflict("分镜图片、视频或生成任务已变化，请重新规划后审阅");
+        } else if (db.fetchExists(db.selectOne().from("shot").where("episode_id=?", episode)))
+            throw ApiException.conflict("这份旧草案未记录现有分镜，请重新规划后审阅");
+        new com.vibestory.provider.ShotDraftValidation().validateCount(storyboardShots(board), board.get("requested_shot_count", Integer.class));
         var ids = shots.replace(user, project, episode, storyboardShots(board));
         db.execute("""
-            update episode set breakdown_state='DONE', shot_revision=shot_revision+1, version=version+1,
+            update episode set breakdown_state='DONE', breakdown_task_id=null, shot_revision=shot_revision+1, version=version+1,
                 updated_at=clock_timestamp() where id=?
             """, episode);
         scope.touchProject(project, user);
@@ -380,6 +443,11 @@ public class CreativeWorkflows {
     // Only the child tool set calls these methods. Identity comes from the run, never model arguments.
     Object childInput(long user, UUID id) {
         var turn = childTurn(user, id);
+        if (turn.get("storyboard_input") != null) {
+            var input = (com.fasterxml.jackson.databind.node.ObjectNode) storyboardInput(turn);
+            input.remove("mediaState");
+            return input;
+        }
         if (Boolean.TRUE.equals(turn.get("original_script"))) return Map.of("brief", turn.get("body", String.class),
             "episodeNumber", episodeRow(user, turn.get("episode_id", Long.class), turn.get("project_id", Long.class))
                 .get("episode_index", Integer.class));
@@ -402,6 +470,8 @@ public class CreativeWorkflows {
 
     Object childPrevious(long user, UUID id) {
         var turn = childTurn(user, id);
+        var currentShots = storyboardInput(turn).path("currentShots");
+        if (currentShots.isArray() && !currentShots.isEmpty()) return Map.of("shots", currentShots, "source", "本轮开始时已保存的分镜");
         if (turn.get("previous_id") == null) return java.util.Map.of();
         var prior = db.fetchOne("select result from creative_turn where id=? and session_id=?", turn.get("previous_id"), turn.get("session_id"));
         return prior == null ? java.util.Map.of() : decode(prior.get(0, String.class), Object.class);
@@ -494,9 +564,65 @@ public class CreativeWorkflows {
     }
 
     private boolean boardCurrent(Record episode, Record board, Record script) {
-        return script != null && script.get("id", UUID.class).equals(board.get("script_id", UUID.class))
+        return (board.get("script_id") == null || script != null && script.get("id", UUID.class).equals(board.get("script_id", UUID.class)))
             && sameLong(board, "story_revision", episode, "story_revision")
             && episode.get("shot_revision", Long.class) == board.get("shot_revision", Long.class) + (state(board) == CreativeState.APPLIED ? 1 : 0);
+    }
+
+    Map<String, Object> storyboardRequirements(long user, long episode) {
+        scope.personalEpisode(user, episode);
+        Integer count = preferredShotCount(episode);
+        return count == null ? Map.of() : Map.of("requestedShotCount", count);
+    }
+
+    private Integer preferredShotCount(long episode) {
+        var prior = db.fetchOne("""
+            select t.requested_shot_count from creative_turn t join creative_session s on s.id=t.session_id
+            where s.episode_id=? and s.role='STORYBOARD' and t.requested_shot_count is not null
+                and t.state in ('QUEUED','RUNNING','READY','APPLIED') order by t.seq desc limit 1
+            """, episode);
+        if (prior != null) return prior.get(0, Integer.class);
+        var plan = db.fetchOne("""
+            select t.requested_shot_count,t.instruction,s.body from creative_episode_source e
+            join creative_turn t on t.id=e.draft_id join creative_source s on s.id=e.source_id where e.episode_id=?
+            """, episode);
+        if (plan == null) return null;
+        if (plan.get("requested_shot_count") != null) return plan.get("requested_shot_count", Integer.class);
+        // Legacy plans retained the user's count only in their frozen source / planning notes.
+        try { return PlanBreakdownRequest.resolve(plan.get("body", String.class), plan.get("instruction", String.class), null, null).shotsPerEpisode(); }
+        catch (ApiException invalidLegacyCount) { return null; }
+    }
+
+    private List<Map<String, Object>> savedShots(long episode) {
+        return db.fetch("""
+            select id,seq,description,dialogue,scene_name,shot_size,camera_move,duration_ms,character_names
+            from shot where episode_id=? order by seq
+            """, episode).stream().map(row -> {
+                var item = new java.util.LinkedHashMap<String, Object>();
+                item.put("id", row.get("id", String.class)); item.put("seq", row.get("seq", Integer.class));
+                item.put("description", row.get("description", String.class)); item.put("dialogue", row.get("dialogue", String.class));
+                item.put("sceneName", row.get("scene_name", String.class)); item.put("shotSize", row.get("shot_size", String.class));
+                item.put("cameraMove", row.get("camera_move", String.class)); item.put("durationMs", row.get("duration_ms", Integer.class));
+                item.put("characterNames", decode(row.get("character_names", String.class), String[].class));
+                return (Map<String, Object>) item;
+            }).toList();
+    }
+
+    private Map<String, Object> storyboardMediaState(long episode) {
+        return Map.of("images", db.fetch("""
+                select id::text,status,selected,(deleted_at is not null) as deleted,version::text
+                from shot_image where episode_id=? order by id
+                """, episode).intoMaps(),
+            "videos", db.fetch("select id::text from video where episode_id=? order by id", episode).getValues(0, String.class),
+            "activeTasks", db.fetch("""
+                select id::text,status,version::text from task where episode_id=? and type in ('IMAGE','VIDEO')
+                and status in ('QUEUED','RUNNING','UNKNOWN') order by id
+                """, episode).intoMaps());
+    }
+
+    private com.fasterxml.jackson.databind.JsonNode storyboardInput(Record row) {
+        String input = row.get("storyboard_input", String.class);
+        return input == null ? json.nullNode() : decode(input, com.fasterxml.jackson.databind.JsonNode.class);
     }
 
     private boolean latestId(Record turn) {
@@ -570,7 +696,7 @@ public class CreativeWorkflows {
     }
 
     private static final String TURN_FIELDS = """
-        id,session_id,source_id,script_id,previous_id,story_revision,shot_revision,state,summary,error,applied_ids
+        id,session_id,source_id,script_id,previous_id,story_revision,shot_revision,state,summary,error,applied_ids,plan_shots,requested_shot_count
         from creative_turn where session_id=?
         """;
 
@@ -637,7 +763,8 @@ public class CreativeWorkflows {
         return new CreativeTurn(row.get("id", UUID.class), row.get("session_id", UUID.class), role, state(row),
             row.get("summary", String.class), row.get("error", String.class), row.get("script_id", UUID.class),
             row.get("previous_id", UUID.class), current,
-            ids == null ? List.of() : Arrays.stream(ids).map(String::valueOf).toList());
+            ids == null ? List.of() : Arrays.stream(ids).map(String::valueOf).toList(),
+            Boolean.TRUE.equals(row.get("plan_shots", Boolean.class)), role == Role.PLAN ? row.get("requested_shot_count", Integer.class) : null);
     }
 
     PlanDraft drafts(Record row) {

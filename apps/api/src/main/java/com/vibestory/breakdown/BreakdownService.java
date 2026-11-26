@@ -13,6 +13,7 @@ import com.vibestory.task.TaskService;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.springframework.stereotype.Service;
@@ -34,6 +35,13 @@ public class BreakdownService {
 
     @Transactional
     public TaskService.Submission submit(long userId, long episodeId, boolean replaceExisting) {
+        return submit(userId, episodeId, replaceExisting, null);
+    }
+
+    @Transactional
+    public TaskService.Submission submit(long userId, long episodeId, boolean replaceExisting, Integer requestedShotCount) {
+        if (requestedShotCount != null && (requestedShotCount < 1 || requestedShotCount > 300))
+            throw ApiException.badRequest("分镜数量须为 1 至 300");
         long projectId = scope.lockEpisode(userId, episodeId);
         var episode = db.fetchOne("select * from episode where id = ?", episodeId);
         String story = episode.get("story_content", String.class);
@@ -42,7 +50,8 @@ public class BreakdownService {
         if (active != null) {
             var input = input(active.get("input_snapshot", String.class));
             if (sameSource(episode, input) && input.provider().equals(properties.provider()) && input.model().equals(model()) &&
-                    input.endpoint().equals(endpoint())) return new TaskService.Submission(active.get("id", String.class));
+                    input.endpoint().equals(endpoint()) && (requestedShotCount == null || Objects.equals(input.requestedShotCount(), requestedShotCount)))
+                return new TaskService.Submission(active.get("id", String.class));
         }
         var unknown = db.fetchOne("select input_snapshot from task where episode_id = ? and type = 'BREAKDOWN' and status = 'UNKNOWN' order by id desc limit 1", episodeId);
         if (unknown != null && sameSource(episode, input(unknown.get("input_snapshot", String.class))))
@@ -53,7 +62,8 @@ public class BreakdownService {
         var scenes = db.fetch("select name from scene_asset where user_id = ? and project_id = ? order by id", userId, projectId)
             .stream().map(row -> new TextProvider.SceneOption(row.get("name", String.class), null)).toList();
         var input = new TextProvider.Input("BREAKDOWN", episodeId, properties.provider(), endpoint(), model(), "breakdown-v1",
-            episode.get("story_revision", Long.class), episode.get("shot_revision", Long.class), story, scenes, properties.maxTokens(), properties.disableThinking());
+            episode.get("story_revision", Long.class), episode.get("shot_revision", Long.class), story, scenes,
+            properties.maxTokens(), properties.disableThinking(), requestedShotCount);
         var snapshot = signatures.of(input);
         var task = db.fetchOne("""
             insert into task(user_id, project_id, episode_id, type, target_type, target_id, provider, input_signature, input_snapshot)
@@ -82,6 +92,7 @@ public class BreakdownService {
     @Transactional
     public Outcome install(long userId, long projectId, long episodeId, long taskId, TextProvider.Input input, TextProvider.Result result) {
         validation.validate(result.shots());
+        validation.validateCount(result.shots(), input.requestedShotCount());
         // TaskStore already holds the parent project and winning task row for this transaction.
         var episode = db.fetchOne("select * from episode where id = ? and user_id = ? for update", episodeId, userId);
         if (episode == null || !Long.valueOf(taskId).equals(episode.get("breakdown_task_id", Long.class)))

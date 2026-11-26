@@ -23,6 +23,8 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import static org.mockito.Mockito.doReturn;
 import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.*;
@@ -45,6 +47,7 @@ class PhaseFourIntegrationTest extends PostgresSupport {
     @Autowired TaskWorker worker;
     @Autowired LocalStorage storage;
     @Autowired StorageCleanup cleanup;
+    @MockitoSpyBean ImageProviders providers;
     private Viewer alice,bob;
     private long project,episode,shot,second,character,scene;
 
@@ -120,6 +123,46 @@ class PhaseFourIntegrationTest extends PostgresSupport {
         assertThat(mock.generate(input,lease.signature()).bytes()).isEqualTo(mock.generate(input,lease.signature()).bytes());
         assertThat(store.succeedImage(lease,lease.version(),mock.generate(input,lease.signature()))).isTrue();
         assertThat(count("shot_image")).isEqualTo(1);
+    }
+
+    @Test void limitedImageReferencesStillFreezeEveryAssetDescriptionAndBindTheSentCharacter() throws Exception {
+        // Exercise MiniMax's capability boundary without making a real generation request.
+        doReturn(new ImageProvider.Capabilities(false, false, 1, false, 1500)).when(providers).capabilities("mock");
+        assets.bind(alice.id(), project, shot, "雨夜街道", List.of("沈夜", "林夕"));
+        long girl = db.fetchOne("select id from character_asset where name='林夕'").get(0, Long.class);
+        db.execute("update project set visual_type='anime' where id=?", project);
+        db.execute("update character_asset set description='清瘦少年，白衬衫，右袖口洗白补丁' where id=?", character);
+        db.execute("update character_asset set description='齐肩黑发少女，白色校服衬衫，浅色笔记本' where id=?", girl);
+        db.execute("update scene_asset set description='夏末暴雨，教学楼廊下，地面潮湿反光，灰蓝色天光' where id=?", scene);
+        var first = upload(true, character, "沈夜参考");
+        var other = upload(true, girl, "林夕参考");
+        var environment = upload(false, scene, "雨夜参考");
+        long original = submit(shot, null);
+        var before = db.fetchOne("select input_snapshot from task where id=?", original).get(0, String.class);
+        var input = images.input(before);
+        assertThat(input.guidance().mode()).isEqualTo("partial");
+        assertThat(input.guidance().usedVersionIds()).containsExactly(first.id());
+        assertThat(input.references()).extracting(ImageProvider.Reference::versionId)
+            .containsExactlyInAnyOrder(first.id(), other.id(), environment.id());
+        assertThat(input.prompt()).startsWith("画面风格：日系赛璐璐")
+            .contains("不使用真人摄影风格", "人物参考图1对应「沈夜」", "清瘦少年，白衬衫，右袖口洗白补丁",
+                "齐肩黑发少女，白色校服衬衫，浅色笔记本", "夏末暴雨，教学楼廊下，地面潮湿反光，灰蓝色天光")
+            .doesNotContain("人物参考图2", "场景参考图对应");
+        finish(original);
+        db.execute("update character_asset set description=? where id=?", "红色大衣，".repeat(500), character);
+        db.execute("update scene_asset set description=? where id=?", "晴天校园🌞，".repeat(500), scene);
+        var next = images.input(db.fetchOne("select input_snapshot from task where id=?", submit(shot, "updated-context")).get(0, String.class));
+        assertThat(next.prompt()).contains("红色大衣", "齐肩黑发少女", "晴天校园🌞", "…");
+        assertThat(next.prompt().codePointCount(0, next.prompt().length())).isLessThanOrEqualTo(1500);
+        String instruction = "保留雨滴细节，不改变服装。".repeat(35);
+        String recipeText = "冷色光线下保留面部的阴影层次。".repeat(25);
+        var recipe = new ImageProvider.RecipeUse("recipe", "version", 1, "雨景", recipeText, Map.of(), recipeText);
+        long creative = Long.parseLong(images.submitCreative(alice.id(), com.vibestory.experience.ImageExperience.TargetType.SHOT,
+            shot, null, instruction, recipe, null, "creative-context", null).taskId());
+        var directed = images.input(db.fetchOne("select input_snapshot from task where id=?", creative).get(0, String.class));
+        assertThat(directed.prompt()).contains(instruction, recipeText, "人物设定「沈夜」", "场景设定「雨夜街道」");
+        assertThat(directed.prompt().codePointCount(0, directed.prompt().length())).isLessThanOrEqualTo(1500);
+        assertThat(db.fetchOne("select input_snapshot from task where id=?", original).get(0, String.class)).isEqualTo(before);
     }
 
     @Test void selectionBelongsToShotAndDoesNotChangeExistingVideoSource() throws Exception {

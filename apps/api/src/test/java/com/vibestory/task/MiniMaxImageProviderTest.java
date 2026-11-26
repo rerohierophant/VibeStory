@@ -73,6 +73,24 @@ class MiniMaxImageProviderTest {
         assertThat(result.mediaType()).isEqualTo("image/png");
     }
 
+    @Test void sendsTheFrozenChosenReferenceNotEveryRecordedSource() throws Exception {
+        var base = input("minimax", true);
+        var frozen = new ImageProvider.Input(base.type(), base.targetId(), base.targetType(), base.provider(), base.endpoint(), base.model(),
+            "日系赛璐璐；人物参考图1对应林夕；沈遇穿白衬衫；廊下灰蓝色雨光", base.aspectRatio(), "image-v2", null,
+            List.of(new ImageProvider.Reference("8", "SCENE", "not-sent-scene.png", "image/png"),
+                new ImageProvider.Reference("9", "CHARACTER", "not-sent-boy.png", "image/png"),
+                new ImageProvider.Reference("7", "CHARACTER", "reference.png", "image/png")),
+            new ImageProvider.Guidance("partial", List.of("7"), null), null);
+        provider("minimax", Duration.ofSeconds(3)).generate(frozen, "signature");
+        var body = json.readTree(request.get());
+        assertThat(body.path("subject_reference").size()).isEqualTo(1);
+        assertThat(body.at("/subject_reference/0/type").asText()).isEqualTo("character");
+        assertThat(body.at("/subject_reference/0/image_file").asText()).isEqualTo("data:image/png;base64," + base64);
+        assertThat(body.path("prompt").asText()).isEqualTo(frozen.prompt());
+        assertThat(body.path("prompt_optimizer").asBoolean()).isFalse();
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
     @Test void httpStatusesDistinguishRejectedRateLimitedAndUnknownWithoutRetries() {
         for(int status:List.of(401,429,408,503)) {
             code.set(status); response.set("{\"error\":\""+KEY+"\"}");

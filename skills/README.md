@@ -1,16 +1,31 @@
 # Skill 文件库
 
+## 短剧创作方法
+
+在分集对话里可以指定创作方法和修改范围，例如「用 `episode-hooks` 整理本集剧本，只改开场和集尾，保留现有真相」或「用 `suspense-storyboard` 规划本集分镜，保留现有五镜，让观众和主角同时看到关键线索」。子 Agent 在创作任务中配合 `script` 或 `storyboard` 使用这些方法，按角色提交草稿。
+
+| 方法 | 适合的任务 | 可用角色 |
+| --- | --- | --- |
+| [悬疑单集写法](suspense-script/SKILL.md) | 从核心疑问、人物选择和证据组织一集 | 主 Agent、剧本 |
+| [开场与集尾钩子](episode-hooks/SKILL.md) | 改开场抓点、场尾转折或集尾断点 | 主 Agent、剧本 |
+| [伏笔、误导与回收](clue-payoff/SKILL.md) | 补伏笔、检查反转依据和跨集线索 | 主 Agent、剧本 |
+| [场景冲突与转折](scene-conflict/SKILL.md) | 把对峙、盘问或谈判写出局势变化 | 主 Agent、剧本 |
+| [对白与潜台词](dialogue-subtext/SKILL.md) | 改信息堆积、台词过直和人物同声 | 主 Agent、剧本 |
+| [悬疑分镜中的信息揭示](suspense-storyboard/SKILL.md) | 规划观众何时看见线索、人物如何反应 | 分镜 |
+
+## 文件格式与加载
+
 目录是唯一可编辑来源，不需要在 Java 中注册。每个 Skill 使用 `<name>/SKILL.md`：
 
 ```markdown
 ---
-name: suspense-script
-description: 按悬疑短剧节奏整理剧本，保留剧情线索
+name: episode-continuity
+description: 核对已读取剧本中的集间时间顺序和人物知情范围
 roles: [SCRIPT]
 ---
 
-先读取本集输入与上版产物，保留人物、主要台词与线索。
-按照开场悬念、转折与收尾钩子整理，提交草稿，按工具校验问题继续修复。
+在已提供的上集结尾和本集开头核对时间、地点和角色分别知道的信息。
+发现衔接缺口时，优先补足本集需要的动作或一句对白，保持后续剧情成立。
 ```
 
 name 与目录名一致，使用小写字母、数字与连字符，最长 64 字符。roles 为 MAIN、SCRIPT、STORYBOARD 的非空子集。

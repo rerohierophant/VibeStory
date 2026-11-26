@@ -51,12 +51,18 @@ public class ImageTaskService {
     }
 
     private ImageProvider.Input shotInput(Record shot, String nonce) {
+        return shotInput(shot, nonce, "", null, null);
+    }
+
+    private ImageProvider.Input shotInput(Record shot, String nonce, String instruction,
+                                          ImageProvider.RecipeUse recipe, UUID feedback) {
         long shotId = shot.get("id", Long.class);
         var characters = new ArrayList<ImageProvider.AssetSnapshot>();
         var references = new ArrayList<ImageProvider.Reference>();
         ImageProvider.AssetSnapshot scene = new ImageProvider.AssetSnapshot(null, shot.get("scene_name", String.class), null, null);
         var refs = db.fetch("""
             select r.role, coalesce(c.id,s.id) as asset_id, coalesce(c.name,s.name) as name,
+                coalesce(c.description,s.description) as description,
                 v.id as version_id,v.label,v.storage_key,v.media_type
             from asset_ref r left join character_asset c on c.id=r.character_id
             left join scene_asset s on s.id=r.scene_id
@@ -75,11 +81,45 @@ public class ImageTaskService {
                     characters.add(new ImageProvider.AssetSnapshot(null, name.asText(), null, null));
         } catch (java.io.IOException error) { throw new IllegalStateException("镜头人物名称无效", error); }
         var sources = new ImageProvider.Sources(List.copyOf(characters), scene);
-        String prompt = shot.get("description", String.class) + "\n景别：" + shot.get("shot_size", String.class)
+        String prompt = style(shot) + "\n生成单幅分镜画面，保持人物外貌、服装与场景设定一致。\n画面："
+            + shot.get("description", String.class) + "\n景别：" + shot.get("shot_size", String.class)
             + "；运镜：" + shot.get("camera_move", String.class)
-            + "；场景：" + scene.name() + "；人物：" + String.join("、", characters.stream().map(ImageProvider.AssetSnapshot::name).toList()) + style(shot);
-        return applyLearning(shot.get("user_id", Long.class), shot.get("project_id", Long.class),
-            input("IMAGE", shotId, "SHOT", prompt, "16:9", sources, references, nonce), prompt, null, null, null);
+            + "；场景：" + scene.name() + "；人物：" + String.join("、", characters.stream().map(ImageProvider.AssetSnapshot::name).toList());
+        // Use the same selection as the frozen guidance; a name alone cannot bind a face to its role.
+        int characterReference = 0;
+        for (var ref : usedReferences(references)) {
+            var source = ref.role().equals("CHARACTER")
+                ? characters.stream().filter(c -> ref.versionId().equals(c.versionId())).findFirst().orElseThrow() : scene;
+            prompt += "\n" + (ref.role().equals("CHARACTER") ? "人物参考图" + (++characterReference) : "场景参考图")
+                + "对应「" + source.name() + "」，保持其视觉设定。"
+                + (ref.role().equals("CHARACTER") ? "不将其身份套用给其他人物。" : "");
+        }
+        String current = instruction.isBlank() ? "" : "\n本轮用户要求：" + instruction;
+        var learning = experience.freeze(shot.get("user_id", Long.class), shot.get("project_id", Long.class),
+            ImageExperience.TargetType.SHOT, shotId, prompt + current, recipe, null, feedback);
+        String reserved = experience.render(current, learning);
+        prompt = appendAssetDescriptions(prompt, refs, reserved.codePointCount(0, reserved.length())) + current;
+        return renderLearning(input("IMAGE", shotId, "SHOT", prompt, "16:9", sources, references, nonce), prompt, learning);
+    }
+
+    private String appendAssetDescriptions(String prompt, List<? extends Record> refs, int reserved) {
+        var described = refs.stream().filter(row -> !Objects.toString(row.get("description"), "").isBlank()).toList();
+        // Extra asset context must not make a previously valid shot exceed the provider's prompt limit.
+        int remaining = Math.min(24000, providers.capabilities(config.provider()).maxPromptCharacters())
+            - prompt.codePointCount(0, prompt.length()) - reserved;
+        for (int index = 0; index < described.size(); index++) {
+            var row = described.get(index);
+            String label = "\n" + ("CHARACTER".equals(row.get("role")) ? "人物设定「" : "场景设定「") + row.get("name") + "」：";
+            int labelLength = label.codePointCount(0, label.length());
+            int budget = Math.min(400, remaining / (described.size() - index) - labelLength);
+            if (budget < 1) continue;
+            String description = row.get("description", String.class).strip();
+            if (description.codePointCount(0, description.length()) > budget)
+                description = description.substring(0, description.offsetByCodePoints(0, budget - 1)) + "…";
+            prompt += label + description;
+            remaining -= labelLength + description.codePointCount(0, description.length());
+        }
+        return prompt;
     }
 
     @Transactional
@@ -88,11 +128,52 @@ public class ImageTaskService {
         return submit(userId, asset.get("project_id", Long.class), null, assetInput(asset, character, nonce));
     }
 
+    public enum AssetType { ALL, CHARACTER, SCENE }
+    public enum AssetSubmissionState { SUBMITTED, EXISTING_IMAGE, ACTIVE, BLOCKED, FAILED }
+    public record AssetSubmission(AssetType type, String name, AssetSubmissionState state, String taskId, String reason) {}
+
+    @Transactional
+    public List<AssetSubmission> submitMissingAssetImages(long user, long project, AssetType type, Set<String> referencedAssets) {
+        scope.lockProject(user, project);
+        scope.personalProject(user, project);
+        var results = new ArrayList<AssetSubmission>();
+        for (var targetType : List.of(AssetType.CHARACTER, AssetType.SCENE)) {
+            if (type != AssetType.ALL && type != targetType) continue;
+            boolean character = targetType == AssetType.CHARACTER;
+            for (var card : assets.list(user, project, character)) {
+                if (referencedAssets.isEmpty() || referencedAssets.contains(targetType.name() + ":" + card.id()))
+                    results.add(submitMissingAssetImage(user, targetType, card));
+            }
+        }
+        return List.copyOf(results);
+    }
+
+    private AssetSubmission submitMissingAssetImage(long user, AssetType type, AssetService.Card card) {
+        if (!card.versions().isEmpty())
+            return new AssetSubmission(type, card.name(), AssetSubmissionState.EXISTING_IMAGE, null, "已有参考图");
+        switch (card.generationState()) {
+            case "queued", "running":
+                return new AssetSubmission(type, card.name(), AssetSubmissionState.ACTIVE, card.taskId(), "已有生成任务");
+            case "unknown":
+                return new AssetSubmission(type, card.name(), AssetSubmissionState.BLOCKED, card.taskId(), "原生成结果未知，请先确认原任务");
+            case "failed":
+                return new AssetSubmission(type, card.name(), AssetSubmissionState.BLOCKED, card.taskId(), "原生成未成功，请在素材卡片处理原任务");
+            default:
+                try {
+                    var task = submitAsset(user, type == AssetType.CHARACTER, Long.parseLong(card.id()), null);
+                    return new AssetSubmission(type, card.name(), AssetSubmissionState.SUBMITTED, task.taskId(), "已提交生成");
+                } catch (ApiException error) {
+                    // Expected validation failures happen before the task insert and leave other submissions intact.
+                    return new AssetSubmission(type, card.name(), AssetSubmissionState.FAILED, null, error.getMessage());
+                }
+        }
+    }
+
     private ImageProvider.Input assetInput(Record asset, boolean character, String nonce) {
         long id = asset.get("id", Long.class);
         var selected = db.fetchOne("select id as version_id,storage_key,media_type from asset_version where " + (character ? "character_id" : "scene_id") + "=? and is_selected", id);
         var references = selected == null ? List.<ImageProvider.Reference>of() : List.of(new ImageProvider.Reference(selected.get("version_id", String.class), character ? "CHARACTER" : "SCENE", selected.get("storage_key", String.class), selected.get("media_type", String.class)));
-        String prompt = (character ? "人物设定，单人清晰正面形象：" : "场景设定，清晰环境全景：") + asset.get("name", String.class) + "。" + asset.get("description", String.class) + style(asset);
+        String prompt = style(asset) + "\n" + (character ? "人物设定，单人清晰正面形象：" : "场景设定，清晰环境全景：") + asset.get("name", String.class) + "。" + asset.get("description", String.class);
         return applyLearning(asset.get("user_id", Long.class), asset.get("project_id", Long.class),
             input("ASSET_IMAGE", id, character ? "CHARACTER" : "SCENE", prompt, character ? "1:1" : "16:9", null, references, nonce),
             prompt, null, null, null);
@@ -106,6 +187,8 @@ public class ImageTaskService {
         long project = row.get("project_id", Long.class);
         var current = type == ImageExperience.TargetType.SHOT ? scope.shot(user, target)
             : assets.lock(user, type == ImageExperience.TargetType.CHARACTER, target);
+        if (sourceTask == null && type == ImageExperience.TargetType.SHOT && uploadedReference == null)
+            return submit(user, project, current.get("episode_id", Long.class), shotInput(current, nonce, instruction, recipe, feedback));
         ImageProvider.Input base;
         if (sourceTask == null) {
             base = type == ImageExperience.TargetType.SHOT
@@ -139,7 +222,12 @@ public class ImageTaskService {
     private ImageProvider.Input applyLearning(long user, long project, ImageProvider.Input input, String base,
                                               ImageProvider.RecipeUse recipe, String source, UUID feedback) {
         var learning = experience.freeze(user, project, ImageExperience.TargetType.valueOf(input.targetType()), input.targetId(), base, recipe, source, feedback);
+        return renderLearning(input, base, learning);
+    }
+
+    private ImageProvider.Input renderLearning(ImageProvider.Input input, String base, ImageProvider.Learning learning) {
         if (learning == null) return input;
+        learning = new ImageProvider.Learning(base, learning.preferences(), learning.recipe(), learning.sourceTaskId(), learning.feedbackId());
         String prompt = experience.render(base, learning);
         validatePrompt(prompt);
         return new ImageProvider.Input(input.type(), input.targetId(), input.targetType(), input.provider(), input.endpoint(), input.model(), prompt,
@@ -150,18 +238,23 @@ public class ImageTaskService {
                                        List<ImageProvider.Reference> available, String nonce) {
         if (nonce != null && (nonce.isBlank() || nonce.length() > 128)) throw ApiException.badRequest("重新生成标识无效");
         validatePrompt(prompt);
-        var capability=providers.capabilities(config.provider());
-        var used=new ArrayList<ImageProvider.Reference>();
-        used.addAll(available.stream().filter(r -> r.role().equals("CHARACTER")).limit(capability.characterReferences()).toList());
-        if (capability.sceneReferences()) used.addAll(available.stream().filter(r -> r.role().equals("SCENE")).toList());
+        var used = usedReferences(available);
         String mode = available.isEmpty() ? "none" : used.isEmpty() ? "text-only" : used.size() == available.size() ? "full" : "partial";
         String notice = config.provider().equals("mock") ? "Mock 占位图，未验证视觉一致性"
             : mode.equals("text-only") ? "当前适配器仅使用文本提示，未发送资产参考图"
-            : mode.equals("partial") ? "MiniMax 仅支持一个人物参考图；其他人物与场景仅记录来源并通过文本描述"
+            : mode.equals("partial") ? "当前 MiniMax 接入仅发送一张人物参考图；其余图片未发送，人物与场景依提示词生成"
             : null;
         return new ImageProvider.Input(type, id, target, config.provider(), config.baseUrl(), config.model(), prompt,
-            aspect, "image-v1", sources,
+            aspect, "image-v2", sources,
             List.copyOf(available), new ImageProvider.Guidance(mode, used.stream().map(ImageProvider.Reference::versionId).toList(), notice), nonce);
+    }
+
+    private List<ImageProvider.Reference> usedReferences(List<ImageProvider.Reference> available) {
+        var capability = providers.capabilities(config.provider());
+        var used = new ArrayList<ImageProvider.Reference>();
+        used.addAll(available.stream().filter(r -> r.role().equals("CHARACTER")).limit(capability.characterReferences()).toList());
+        if (capability.sceneReferences()) used.addAll(available.stream().filter(r -> r.role().equals("SCENE")).toList());
+        return used;
     }
 
     private void validatePrompt(String prompt) {
@@ -172,7 +265,9 @@ public class ImageTaskService {
 
     private String style(Record row) {
         var preset=styles.resolve(row.get("user_id",Long.class), row.get("visual_type",String.class));
-        return "；画面风格：" + preset.label() + "。" + preset.hint() + "。" + row.get("style",String.class);
+        return "画面风格：" + preset.label() + "。" + preset.hint() + "。"
+            + ("anime".equals(preset.id()) ? "二维赛璐璐动画，保持动画人物造型，不使用真人摄影风格。" : "")
+            + Objects.toString(row.get("style"), "");
     }
     private ImageProvider.Reference reference(Record row) {
         return new ImageProvider.Reference(row.get("version_id", String.class), row.get("role", String.class), row.get("storage_key", String.class), row.get("media_type", String.class));

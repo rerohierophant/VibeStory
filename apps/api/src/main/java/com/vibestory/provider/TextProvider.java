@@ -10,7 +10,14 @@ public interface TextProvider {
     record SceneOption(String name, List<String> keywords) {}
     record Input(String type, long targetId, String provider, String endpoint, String model,
                  String promptVersion, long storyRevision, long shotRevision, String story,
-                 List<SceneOption> sceneOptions, int maxTokens, boolean disableThinking) {}
+                 List<SceneOption> sceneOptions, int maxTokens, boolean disableThinking, Integer requestedShotCount) {
+        public Input(String type, long targetId, String provider, String endpoint, String model,
+                     String promptVersion, long storyRevision, long shotRevision, String story,
+                     List<SceneOption> sceneOptions, int maxTokens, boolean disableThinking) {
+            this(type, targetId, provider, endpoint, model, promptVersion, storyRevision, shotRevision, story,
+                sceneOptions, maxTokens, disableThinking, null);
+        }
+    }
     record ShotDraft(String description, String dialogue, String sceneName, String shotSize,
                      String cameraMove, int durationMs, List<String> characterNames) {
         public ShotDraft withDefaultDuration() {

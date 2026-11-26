@@ -98,6 +98,64 @@ class AgentRuntimeIntegrationTest extends PostgresSupport {
         assertThat(db.fetchCount(db.selectFrom("agent_chat_message"))).isEqualTo(1);
     }
 
+    @Test void projectChatSubmitsMissingAssetReferencesAndReportsPartialResults() throws Exception {
+        db.execute("insert into character_asset(user_id,project_id,name,description) values (?,?,'林越','夜班检票员')", alice.id(), project);
+        long illustrated = db.fetchOne("insert into character_asset(user_id,project_id,name) values (?,?,'老周') returning id",
+            alice.id(), project).get(0, Long.class);
+        db.execute("""
+            insert into asset_version(user_id,project_id,character_id,source,label,storage_key,media_type,is_selected)
+            values (?,?,?,'uploaded','基准图','fixture-reference.png','image/png',true)
+            """, alice.id(), project, illustrated);
+        long active = db.fetchOne("insert into scene_asset(user_id,project_id,name) values (?,?,'楼道') returning id",
+            alice.id(), project).get(0, Long.class);
+        long unknown = db.fetchOne("insert into scene_asset(user_id,project_id,name) values (?,?,'水箱间') returning id",
+            alice.id(), project).get(0, Long.class);
+        for (long asset : List.of(active, unknown)) {
+            mvc.perform(post("/api/assets/scenes/" + asset + "/image-tasks").with(user(alice)).with(csrf())
+                .contentType("application/json").content("{}")).andExpect(status().isAccepted());
+        }
+        db.execute("update task set status='UNKNOWN' where type='ASSET_IMAGE' and target_type='SCENE' and target_id=?", unknown);
+        db.execute("insert into scene_asset(user_id,project_id,name,description) values (?,?,'坏输入',?)", alice.id(), project, "字".repeat(9000));
+        db.execute("insert into scene_asset(user_id,project_id,name,description) values (?,?,'顶楼天台','夜空和护栏')", alice.id(), project);
+        long otherProject = db.fetchOne("insert into project(user_id,name,visual_type) values (?,'另一个项目','realistic') returning id",
+            alice.id()).get(0, Long.class);
+        db.execute("insert into scene_asset(user_id,project_id,name) values (?,?,'不在本项目')", alice.id(), otherProject);
+
+        String instruction = "你把这些人物跟场景素材都生成一下";
+        UUID session = UUID.randomUUID();
+        var first = projectChat(project, session, instruction).path("messages").get(0);
+        assertThat(first.path("execution").path("state").asText()).isEqualTo("DONE");
+        UUID run = UUID.fromString(first.path("execution").path("id").asText());
+        assertThat(toolNames(run)).containsExactly("load_skill", "get_status", "generate_asset_references");
+        assertThat(first.path("result").path("message").asText()).contains("已提交 2 项", "已跳过 2 项", "需处理 2 项");
+        assertThat(first.path("result").path("details").toString()).contains("林越", "顶楼天台", "已有参考图", "已有生成任务", "原生成结果未知", "坏输入");
+        var tasks = db.fetch("select project_id,status,input_snapshot from task where type='ASSET_IMAGE' order by id");
+        assertThat(tasks).hasSize(4).allSatisfy(task -> assertThat(task.get("project_id", Long.class)).isEqualTo(project));
+        assertThat(tasks.get(2).get("input_snapshot", String.class)).contains("林越", "夜班检票员");
+        assertThat(tasks.get(3).get("input_snapshot", String.class)).contains("顶楼天台", "夜空和护栏");
+
+        var again = projectChat(project, session, instruction).path("messages").get(1);
+        assertThat(again.path("result").path("message").asText()).contains("已提交 0 项");
+        assertThat(db.fetchCount(db.selectFrom("task"))).isEqualTo(4);
+    }
+
+    @Test void assetBatchUsesOnlyExplicitlyMentionedAssetsWhenPresent() throws Exception {
+        long character = db.fetchOne("insert into character_asset(user_id,project_id,name) values (?,?,'林越') returning id",
+            alice.id(), project).get(0, Long.class);
+        long scene = db.fetchOne("insert into scene_asset(user_id,project_id,name) values (?,?,'楼道') returning id",
+            alice.id(), project).get(0, Long.class);
+        db.execute("insert into scene_asset(user_id,project_id,name) values (?,?,'顶楼天台')", alice.id(), project);
+        var response = mvc.perform(multipart("/api/agent/conversations/" + conversation + "/messages")
+            .param("requestKey", UUID.randomUUID().toString()).param("episodeId", Long.toString(episode))
+            .param("instruction", "把选中的人物和场景都生成参考图")
+            .param("referenceKeys", "CHARACTER:" + character, "SCENE:" + scene).with(user(alice)).with(csrf()))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        var message = json.readTree(response).path("messages").get(0);
+        assertThat(message.path("execution").path("state").asText()).isEqualTo("DONE");
+        assertThat(db.fetch("select target_type || ':' || target_id from task order by id").getValues(0, String.class))
+            .containsExactly("CHARACTER:" + character, "SCENE:" + scene);
+    }
+
     @Test void streamsToolProgressBeforeReplyAndPreservesMarkdownWithTheReceipt() throws Exception {
         String markdown = "**可以继续创作**\n\n1. 检查本集镜头\n2. 选择下一步";
         doAnswer(call -> {
@@ -168,6 +226,39 @@ class AgentRuntimeIntegrationTest extends PostgresSupport {
         assertThat(getJson(projectPath).path("episodes")).isEmpty();
     }
 
+    @Test void confirmedConversationIdeaCanStartAProjectAndItsPlanCanBeAcceptedWithoutRepeatingAnId() throws Exception {
+        long emptyProject = db.fetchOne("insert into project(user_id,name,visual_type) values (?,'新故事','realistic') returning id",
+            alice.id()).get(0, Long.class);
+        UUID session = UUID.randomUUID();
+        String idea = "夜班检票员发现一张明天的车票，乘客却坚持说列车昨天已经到站。";
+        var turns = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> {
+            if (!call.getArgument(0).equals("MAIN")) return call.callRealMethod();
+            return switch (turns.getAndIncrement()) {
+                case 0 -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                    .put("content", "建议设定：" + idea + "同意后我会保存到项目并规划分集。"), json.createObjectNode());
+                case 1 -> reply("start_project_idea", Map.of("idea", idea, "output", "SCRIPT_AND_SHOTS", "shotsPerEpisode", 5));
+                case 2 -> reply("execute_action", Map.of("instruction", "确认分集草案"));
+                default -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                    .put("content", "已采用这版分集安排。"), json.createObjectNode());
+            };
+        }).when(model).complete(anyString(), any());
+        projectChat(emptyProject, session, "先给这个短剧想一个设定，确定后每集拆五个分镜");
+        var planned = projectChat(emptyProject, session, "就这个，开工吧").path("messages").get(1);
+        assertThat(planned.path("execution").path("state").asText()).isEqualTo("DONE");
+        String planId = planned.path("result").path("projectPlanId").asText();
+        assertThat(getJson("/api/projects/" + emptyProject + "/creative").path("source").path("ideaText").asText()).isEqualTo(idea);
+        assertThat(getJson("/api/projects/" + emptyProject + "/creative").path("plan").path("shotsPerEpisode").asInt()).isEqualTo(5);
+        worker.runOne();
+        assertThat(getJson("/api/projects/" + emptyProject + "/creative").path("plan").path("state").asText()).isEqualTo("READY");
+        var accepted = projectChat(emptyProject, session, "看过了，就用这一版分集安排").path("messages").get(2);
+        assertThat(accepted.path("execution").path("state").asText()).isEqualTo("DONE");
+        assertThat(db.fetchOne("select state from creative_turn where id=?", UUID.fromString(planId)).get(0, String.class)).isEqualTo("APPLIED");
+        assertThat(getJson("/api/projects/" + emptyProject).path("episodes")).isNotEmpty();
+        assertThat(db.fetchOne("select input_snapshot->>'requestedShotCount' from task where project_id=?", emptyProject)
+            .get(0, String.class)).isEqualTo("5");
+    }
+
     @Test void mainWaitsForIndependentScriptAndStoryboardAndContinuesAfterReload() throws Exception {
         UUID key = UUID.randomUUID();
         var first = chat("先整理本集剧本，然后规划分镜", key).path("messages").get(0);
@@ -191,6 +282,73 @@ class AgentRuntimeIntegrationTest extends PostgresSupport {
         assertThat(db.fetchCount(db.selectFrom("shot"))).isZero(); // Never adopt or generate media without the user.
         assertThat(chat("先整理本集剧本，然后规划分镜", key).path("messages")).hasSize(1);
         assertThat(db.fetchCount(db.selectFrom("creative_turn"))).isEqualTo(2);
+    }
+
+    @Test void tooManyShotsRevisesSavedStoryboardUsingTheOriginalProjectCountWithoutRewritingTheStory() throws Exception {
+        String idea = source + "做成三集，每集5个分镜。";
+        long sourceId = db.fetchOne("insert into creative_source(project_id,request_key,name,body,kind) values (?,?,'想法',?,'IDEA') returning id",
+            project, UUID.randomUUID(), idea).get(0, Long.class);
+        UUID planSession = UUID.randomUUID(), planId = UUID.randomUUID();
+        db.execute("insert into creative_session(id,project_id,role) values (?,?,'PLAN')", planSession, project);
+        // A pre-V37 plan only retained the count in the frozen idea, like the reported project.
+        db.execute("""
+            insert into creative_turn(id,session_id,request_key,source_id,instruction,provider,endpoint,model,state)
+            values (?,?,?,?,'','mock','','mock','APPLIED')
+            """, planId, planSession, UUID.randomUUID(), sourceId);
+        db.execute("insert into creative_episode_source values (?,?,?,?,?)", episode, sourceId, planId, 0, idea.length());
+        for (int i = 1; i <= 17; i++) db.execute("""
+            insert into shot(user_id,project_id,episode_id,seq,scene_name,description)
+            values (?,?,?,?,'便利店',?)
+            """, alice.id(), project, episode, i, "已有镜头 " + i + " 的现场细节");
+
+        UUID key = UUID.randomUUID();
+        var first = chat("17个镜头有点太多了", key).path("messages").get(0);
+        UUID run = UUID.fromString(first.path("execution").path("id").asText());
+        assertThat(runtime.view(alice.id(), run).state()).isEqualTo("WAITING");
+        worker.runOne(); runtime.resumeOne();
+        var message = getJson("/api/agent/conversations/" + conversation).path("messages").get(0);
+        assertThat(message.path("execution").path("state").asText()).isEqualTo("DONE");
+        String boardId = message.path("result").path("storyboardId").asText();
+        assertThat(boardId).isNotBlank();
+        assertThat(toolNames(run)).contains("delegate_child", "await_child").doesNotContain("episode_script");
+        assertThat(db.fetchCount(db.selectFrom("creative_turn").where("session_id in (select id from creative_session where role='SCRIPT')"))).isZero();
+        var input = json.readTree(db.fetchOne("select result from agent_tool_call where run_id=? and name='read_input'", UUID.fromString(boardId)).get(0, String.class)).path("data");
+        assertThat(input.path("script").asText()).isEqualTo(source);
+        assertThat(input.path("currentShots")).hasSize(17);
+        assertThat(input.path("requestedShotCount").asInt()).isEqualTo(5);
+        var preview = getJson(creative + "/storyboard/" + boardId);
+        assertThat(preview.path("shots")).hasSize(5);
+        assertThat(preview.path("originalShotCount").asInt()).isEqualTo(17);
+        assertThat(getJson("/api/episodes/" + episode + "/shots")).hasSize(17);
+        assertThat(chat("17个镜头有点太多了", key).path("messages")).hasSize(1);
+
+        var applied = postJson(creative + "/storyboard/" + boardId + "/apply", null);
+        assertThat(applied.path("appliedIds")).hasSize(5);
+        assertThat(postJson(creative + "/storyboard/" + boardId + "/apply", null)).isEqualTo(applied);
+        assertThat(getJson("/api/episodes/" + episode + "/shots")).hasSize(5);
+        assertThat(getJson("/api/episodes/" + episode).path("story").asText()).isEqualTo(source);
+        assertThat(db.fetchCount(db.selectFrom("task"))).isZero();
+    }
+
+    @Test void storyboardReplacementRejectsChangedShotsAndMediaAndAcceptsReviewedMedia() throws Exception {
+        long shot = db.fetchOne("insert into shot(user_id,project_id,episode_id,seq,scene_name,description) values (?,?,?,1,'便利店','原画面') returning id",
+            alice.id(), project, episode).get(0, Long.class);
+        String board = postJson(creative + "/storyboard", Map.of("requestKey", UUID.randomUUID(), "shotCount", 2)).path("id").asText();
+        worker.runOne();
+        db.execute("insert into shot_image(shot_id,episode_id,storage_key) values (?,?,'mock-frame')", shot, episode);
+        mvc.perform(post(creative + "/storyboard/" + board + "/apply").with(user(alice)).with(csrf())).andExpect(status().isConflict());
+        assertThat(db.fetchCount(db.selectFrom("shot_image"))).isEqualTo(1);
+        board = postJson(creative + "/storyboard", Map.of("requestKey", UUID.randomUUID(), "shotCount", 2)).path("id").asText();
+        worker.runOne();
+        assertThat(getJson(creative + "/storyboard/" + board).path("replacesMedia").asBoolean()).isTrue();
+        db.execute("update episode set shot_revision=shot_revision+1 where id=?", episode);
+        mvc.perform(post(creative + "/storyboard/" + board + "/apply").with(user(alice)).with(csrf())).andExpect(status().isConflict());
+        board = postJson(creative + "/storyboard", Map.of("requestKey", UUID.randomUUID(), "shotCount", 2)).path("id").asText();
+        worker.runOne();
+        mvc.perform(post(creative + "/storyboard/" + board + "/apply").with(user(bob)).with(csrf())).andExpect(status().isNotFound());
+        postJson(creative + "/storyboard/" + board + "/apply", null);
+        assertThat(getJson("/api/episodes/" + episode + "/shots")).hasSize(2);
+        assertThat(db.fetchCount(db.selectFrom("shot_image"))).isZero();
     }
 
     @Test void episodeRequestFillsAnExistingBlankEpisodeAndRejectsOverwritingIt() throws Exception {
@@ -261,9 +419,9 @@ class AgentRuntimeIntegrationTest extends PostgresSupport {
 
     @Test void aSingleDraftCallWaitsForBothArtifactsAndKeepsFiveShotsUnapplied() throws Exception {
         doAnswer(call -> call.getArgument(0).equals("MAIN")
-            ? reply("delegate_child", Map.of("role", "SCRIPT_AND_STORYBOARD", "instruction", "整理并拆镜", "shotCount", 5))
+            ? reply("delegate_child", Map.of("role", "SCRIPT_AND_STORYBOARD", "instruction", "整理并拆镜，结尾保留闪两下的暗号", "shotCount", 5))
             : call.callRealMethod()).when(model).complete(anyString(), any());
-        var submitted = chat("把剧本理顺，再给我大概五个分镜草案。", UUID.randomUUID()).path("messages").get(0);
+        var submitted = chat("把这集理顺，再给我五个可拍的画面草案。", UUID.randomUUID()).path("messages").get(0);
         UUID run = UUID.fromString(submitted.path("execution").path("id").asText());
         assertThat(runtime.view(alice.id(), run).state()).isEqualTo("WAITING");
         worker.runOne();
@@ -277,6 +435,8 @@ class AgentRuntimeIntegrationTest extends PostgresSupport {
         assertThat(drafts.path("script").path("state").asText()).isEqualTo("READY");
         assertThat(drafts.path("storyboard").path("summary").asText()).contains("5 镜");
         assertThat(drafts.path("storyboard").path("state").asText()).isEqualTo("READY");
+        assertThat(db.fetch("select instruction from creative_turn").getValues(0, String.class))
+            .hasSize(2).allMatch(instruction -> instruction.contains("结尾保留闪两下的暗号"));
         assertThat(getJson("/api/episodes/" + episode).path("story").asText()).isEqualTo(source);
         assertThat(db.fetchCount(db.selectFrom("shot"))).isZero();
     }
@@ -309,7 +469,7 @@ class AgentRuntimeIntegrationTest extends PostgresSupport {
         doAnswer(call -> reply("episode_script", Map.of("action", "SAVE_REPLY", "replyRunId", sourceRun.toString())))
             .when(model).complete(anyString(), any());
         UUID key = UUID.randomUUID();
-        String save = "把你刚写的那版存到本集正文。";
+        String save = "可以，就按刚才说的办。";
         var saved = chat(save, key).path("messages").get(1);
         assertThat(saved.path("execution").path("state").asText()).isEqualTo("DONE");
         assertThat(getJson("/api/episodes/" + episode).path("story").asText()).isEqualTo(script);
@@ -357,6 +517,90 @@ class AgentRuntimeIntegrationTest extends PostgresSupport {
             .contains("冷白顶灯", "窗外是夜色").doesNotContain("错误槽位");
     }
 
+    @Test void knownImageTargetCanGenerateWithoutRepeatingContextReadsOrKeywords() throws Exception {
+        long scene = db.fetchOne("insert into scene_asset(user_id,project_id,name) values (?,?,'老电车车厢') returning id",
+            alice.id(), project).get(0, Long.class);
+        var turns = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> turns.getAndIncrement() < 2
+            ? reply("generate_image", Map.of("targetType", "SCENE", "targetId", Long.toString(scene), "instruction", "按已定构图，冷白顶灯与窗外夜色"))
+            : new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "已提交车厢参考图。"), json.createObjectNode()))
+            .when(model).complete(anyString(), any());
+        var execution = chat("就照刚才的构图来一张", UUID.randomUUID()).path("messages").get(0).path("execution");
+        assertThat(execution.path("state").asText()).isEqualTo("DONE");
+        assertThat(execution.path("trace")).hasSize(2).allMatch(step -> step.path("ok").asBoolean());
+        assertThat(db.fetchCount(db.selectFrom("image_creation"))).isEqualTo(1);
+        assertThat(db.fetchCount(db.selectFrom("task").where("type='ASSET_IMAGE'"))).isEqualTo(1);
+    }
+
+    @Test void relaxedImageToolsStillRejectTargetsFromAnotherProject() throws Exception {
+        long foreign = db.fetchOne("insert into project(user_id,name,visual_type) values (?,'别处','realistic') returning id",
+            alice.id()).get(0, Long.class);
+        long scene = db.fetchOne("insert into scene_asset(user_id,project_id,name) values (?,?,'车厢') returning id",
+            alice.id(), foreign).get(0, Long.class);
+        var once = new AtomicBoolean();
+        doAnswer(call -> once.compareAndSet(false, true)
+            ? reply("generate_image", Map.of("targetType", "SCENE", "targetId", Long.toString(scene), "instruction", "冷白灯光"))
+            : new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "当前项目内找不到该场景。"), json.createObjectNode()))
+            .when(model).complete(anyString(), any());
+        var execution = chat("就照刚才的构图来一张", UUID.randomUUID()).path("messages").get(0).path("execution");
+        assertThat(execution.path("state").asText()).isEqualTo("FAILED");
+        assertThat(execution.path("trace").get(0).path("ok").asBoolean()).isFalse();
+        assertThat(db.fetchCount(db.selectFrom("task"))).isZero();
+    }
+
+    @Test void conversationalApprovalCanReplaceStoryButStillRequiresTheCurrentRevision() throws Exception {
+        String script = "【第一场】末班车停在空荡的站台，检票员举起一张来自明天的车票。";
+        doAnswer(call -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+            .put("content", "<!-- screenplay -->\n" + script + "\n<!-- /screenplay -->\n可以用这一版替换本集正文。"), json.createObjectNode()))
+            .when(model).complete(anyString(), any());
+        chat("给本集试写一版新开场，先在聊天里", UUID.randomUUID());
+        long revision = getJson("/api/episodes/" + episode).path("storyRevision").asLong();
+        var turns = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> switch (turns.getAndIncrement()) {
+            case 0 -> reply("episode_script", Map.of("action", "SAVE_REPLY", "storyRevision", revision + 1));
+            default -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "正文版本不一致，需要核对。"), json.createObjectNode());
+        }).when(model).complete(anyString(), any());
+        var failed = chat("好，这一版作为最终稿", UUID.randomUUID()).path("messages").get(1);
+        assertThat(failed.path("execution").path("state").asText()).isEqualTo("FAILED");
+        assertThat(failed.path("error").asText()).contains("正文已被修改");
+        assertThat(getJson("/api/episodes/" + episode).path("story").asText()).isEqualTo(source);
+        doAnswer(call -> reply("episode_script", Map.of("action", "SAVE_REPLY", "storyRevision", revision)))
+            .when(model).complete(anyString(), any());
+        var saved = chat("核对过了，就按那一版办", UUID.randomUUID()).path("messages").get(2);
+        assertThat(saved.path("execution").path("state").asText()).isEqualTo("DONE");
+        assertThat(getJson("/api/episodes/" + episode).path("story").asText()).isEqualTo(script);
+    }
+
+    @Test void workbenchCommandsAcceptConversationalApprovalWithoutLoadingASkill() throws Exception {
+        var turns = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> switch (turns.getAndIncrement()) {
+            case 0 -> reply("execute_action", Map.of("instruction", "确认全部镜头"));
+            case 1 -> reply("execute_action", Map.of("instruction", "只重试上次失败的"));
+            default -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "已核对本集镜头与失败任务。"), json.createObjectNode());
+        }).when(model).complete(anyString(), any());
+        var execution = chat("画面都定了，没成功的再跑一次", UUID.randomUUID()).path("messages").get(0).path("execution");
+        assertThat(execution.path("state").asText()).isEqualTo("FAILED");
+        assertThat(execution.path("trace")).hasSize(2);
+        assertThat(execution.path("trace").get(0).path("ok").asBoolean()).isTrue();
+        assertThat(execution.path("trace").get(1).path("message").asText()).isEqualTo("本集还没有生成批次");
+    }
+
+    @Test void knownWorkbenchInstructionCanBeNormalizedWithoutVerbatimMatching() throws Exception {
+        var once = new AtomicBoolean();
+        doAnswer(call -> once.compareAndSet(false, true)
+            ? reply("execute_action", Map.of("instruction", "请把项目风格设为写实"))
+            : new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "已设置项目风格。"), json.createObjectNode()))
+            .when(model).complete(anyString(), any());
+        var execution = chat("把项目风格改为写实", UUID.randomUUID()).path("messages").get(0).path("execution");
+        assertThat(execution.path("state").asText()).isEqualTo("DONE");
+        assertThat(execution.path("trace")).hasSize(1).allMatch(step -> step.path("ok").asBoolean());
+    }
+
     @Test void structuredContinuationCanSaveOnlyTheNewStory() throws Exception {
         long sequel = db.fetchOne("insert into episode(user_id,project_id,title,episode_index) values (?,?,'追踪',2) returning id",
             alice.id(), project).get(0, Long.class);
@@ -385,6 +629,69 @@ class AgentRuntimeIntegrationTest extends PostgresSupport {
         assertThat(getJson("/api/episodes/" + sequel + "/shots")).isEmpty();
         assertThat(db.fetchCount(db.selectFrom("episode"))).isEqualTo(2);
         assertThat(db.fetchCount(db.selectFrom("creative_turn"))).isEqualTo(1);
+    }
+
+    @Test void confirmedSuggestionsCanRenameTwoEpisodesWithoutRepeatingTheirTitles() throws Exception {
+        long second = db.fetchOne("insert into episode(user_id,project_id,title,episode_index) values (?,?,'追踪',2) returning id",
+            alice.id(), project).get(0, Long.class);
+        doAnswer(call -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+            .put("content", "建议第一集叫《闪两下》，第二集叫《他要的暗号》。"), json.createObjectNode()))
+            .when(model).complete(anyString(), any());
+        chat("给前两集各想一个新集名，先只讨论", UUID.randomUUID());
+        assertThat(getJson("/api/episodes/" + episode).path("title").asText()).isEqualTo("雨夜");
+        assertThat(getJson("/api/episodes/" + second).path("title").asText()).isEqualTo("追踪");
+
+        var turns = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> switch (turns.getAndIncrement()) {
+            case 0 -> reply("get_status", Map.of());
+            case 1 -> reply("rename_episode", Map.of("episodeNumber", 1, "title", "闪两下"));
+            case 2 -> reply("rename_episode", Map.of("episodeNumber", 2, "title", "他要的暗号"));
+            default -> new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "已改好两集的名字。"), json.createObjectNode());
+        }).when(model).complete(anyString(), any());
+        UUID key = UUID.randomUUID();
+        var message = chat("可以，就按你建议的把两集改名", key).path("messages").get(1);
+        var execution = message.path("execution");
+        assertThat(execution.path("state").asText()).isEqualTo("DONE");
+        assertThat(execution.path("trace")).hasSize(3).allMatch(step -> step.path("ok").asBoolean());
+        assertThat(getJson("/api/episodes/" + episode).path("title").asText()).isEqualTo("闪两下");
+        assertThat(getJson("/api/episodes/" + second).path("title").asText()).isEqualTo("他要的暗号");
+        assertThat(db.fetchOne("select request from agent_model_call where run_id=? order by round limit 1",
+            UUID.fromString(execution.path("id").asText())).get(0, String.class)).contains("闪两下", "他要的暗号");
+        clearInvocations(model);
+        assertThat(chat("可以，就按你建议的把两集改名", key).path("messages")).hasSize(2);
+        verifyNoInteractions(model);
+    }
+
+    @Test void delegatedNamingCanApplyAnAgentChosenTitle() throws Exception {
+        var once = new AtomicBoolean();
+        doAnswer(call -> once.compareAndSet(false, true)
+            ? reply("rename_episode", Map.of("episodeNumber", 0, "title", "闪两下"))
+            : new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "本集已改名为《闪两下》。"), json.createObjectNode()))
+            .when(model).complete(anyString(), any());
+        var execution = chat("帮当前集取一个更贴合剧情的名字，直接改好", UUID.randomUUID())
+            .path("messages").get(0).path("execution");
+        assertThat(execution.path("state").asText()).isEqualTo("DONE");
+        assertThat(execution.path("trace")).hasSize(1).allMatch(step -> step.path("ok").asBoolean());
+        assertThat(getJson("/api/episodes/" + episode).path("title").asText()).isEqualTo("闪两下");
+        assertThat(getJson("/api/episodes/" + episode).path("story").asText()).isEqualTo(source);
+    }
+
+    @Test void discussionCannotApplySuggestedEpisodeTitle() throws Exception {
+        var once = new AtomicBoolean();
+        doAnswer(call -> once.compareAndSet(false, true)
+            ? reply("rename_episode", Map.of("episodeNumber", 0, "title", "闪两下"))
+            : new AgentLoopModel.Reply(json.createObjectNode().put("role", "assistant")
+                .put("content", "建议本集叫《闪两下》。"), json.createObjectNode()))
+            .when(model).complete(anyString(), any());
+        var execution = chat("给本集想一个新名字，只讨论", UUID.randomUUID())
+            .path("messages").get(0).path("execution");
+        assertThat(execution.path("state").asText()).isEqualTo("FAILED");
+        assertThat(execution.path("trace")).hasSize(1);
+        assertThat(execution.path("trace").get(0).path("ok").asBoolean()).isFalse();
+        assertThat(execution.path("trace").get(0).path("message").asText()).contains("只想讨论或查询");
+        assertThat(getJson("/api/episodes/" + episode).path("title").asText()).isEqualTo("雨夜");
     }
 
     @Test void discussionCanReadStoryButCannotCreateAnEpisode() throws Exception {
@@ -524,6 +831,11 @@ class AgentRuntimeIntegrationTest extends PostgresSupport {
     private JsonNode chat(String instruction, UUID key) throws Exception {
         return json.readTree(mvc.perform(multipart("/api/agent/conversations/"+conversation+"/messages").param("requestKey",key.toString())
             .param("projectId",Long.toString(project)).param("episodeId",Long.toString(episode)).param("instruction",instruction)
+            .with(user(alice)).with(csrf())).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+    }
+    private JsonNode projectChat(long projectId, UUID session, String instruction) throws Exception {
+        return json.readTree(mvc.perform(multipart("/api/agent/conversations/" + session + "/messages")
+            .param("requestKey", UUID.randomUUID().toString()).param("projectId", Long.toString(projectId)).param("instruction", instruction)
             .with(user(alice)).with(csrf())).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
     }
     private JsonNode postJson(String path, Object body) throws Exception {

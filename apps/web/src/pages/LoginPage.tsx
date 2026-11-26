@@ -66,16 +66,16 @@ export function LoginPage() {
 
           <div className="max-w-lg">
             <h1 className="text-[42px] leading-[1.15] tracking-wide">
-              从一段文本，
+              和 Agent 一起，
               <br />
-              到一个可审的分镜。
+              把故事变成镜头。
             </h1>
             <p className="mt-6 text-[15px] leading-7 text-muted">
-              上传故事，AI 拆解镜头，产出分镜图与视频片段。
-              每一镜都是独立事务：改一镜，不动其余。
+              从一个想法出发，和 Agent 一起写剧本、拆分镜、生成画面与视频片段。
+              逐镜审阅修改，查看版本与生成来源；将满意的创作方法保存为配方，在新作品中复用。
             </p>
             <div className="mt-10 flex flex-wrap gap-2 text-xs text-muted">
-              {['文本拆解', '资产版本', '分镜图', '图生视频', '来源追溯'].map((tag) => (
+              {['Agent 协作', '分镜与视频', '逐镜迭代', '版本追溯', '配方复用'].map((tag) => (
                 <span key={tag} className="rounded-full border border-white/10 px-3 py-1">
                   {tag}
                 </span>

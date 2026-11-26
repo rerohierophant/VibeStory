@@ -65,6 +65,22 @@ class OpenAiCompatibleTextProviderTest {
         assertThat(new TextProperties("openai-compatible", endpoint, "deepseek-flash", KEY, Duration.ofSeconds(3), 8192, true).toString()).doesNotContain(KEY);
     }
 
+    @Test void sendsTheFrozenShotCountAndRejectsAResponseWithAnotherCount() throws Exception {
+        var original = input();
+        var counted = new TextProvider.Input(original.type(), original.targetId(), original.provider(), original.endpoint(),
+            original.model(), original.promptVersion(), original.storyRevision(), original.shotRevision(), original.story(),
+            original.sceneOptions(), original.maxTokens(), original.disableThinking(), 2);
+        assertThatThrownBy(() -> provider(Duration.ofSeconds(3)).generate(counted))
+            .isInstanceOfSatisfying(ProviderException.class, error -> {
+                assertThat(error.code()).isEqualTo("TEXT_INVALID_OUTPUT");
+                assertThat(error.retryable()).isTrue();
+            });
+        var sent = json.readTree(json.readTree(requestBody.get()).at("/messages/1/content").asText());
+        assertThat(sent.path("requestedShotCount").asInt()).isEqualTo(2);
+        response.set(envelope("{\"shots\":[" + DRAFT + "," + DRAFT + "]}", "stop"));
+        assertThat(provider(Duration.ofSeconds(3)).generate(counted).shots()).hasSize(2);
+    }
+
     @Test void rejectsMarkdownUnknownFieldsAndInvalidTypesWithRawDiagnostics() throws Exception {
         for (String content : List.of("```json\n{\"shots\":[]}\n```", "{\"shots\":[" + DRAFT + "],\"extra\":true}",
                 "{\"shots\":[" + DRAFT.replace("3000", "3000.1") + "]}",
